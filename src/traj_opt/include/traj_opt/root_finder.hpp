@@ -2,7 +2,7 @@
 #define ROOT_FINDER_HPP
 
 #define _USE_MATH_DEFINES
-#include <Eigen/Eigen>
+#include <eigen3/Eigen/Eigen>
 #include <cfloat>
 #include <cmath>
 #include <set>

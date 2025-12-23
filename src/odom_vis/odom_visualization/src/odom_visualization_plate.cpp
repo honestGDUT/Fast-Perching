@@ -2,7 +2,7 @@
 #include <ros/ros.h>
 #include <visualization_msgs/Marker.h>
 
-#include <Eigen/Geometry>
+#include <eigen3/Eigen/Geometry>
 
 static double height_, width_, platform_r_;
 

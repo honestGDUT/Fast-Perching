@@ -5,7 +5,7 @@
 #include <sensor_msgs/PointCloud2.h>
 #include <visualization_msgs/MarkerArray.h>
 
-#include <Eigen/Geometry>
+#include <eigen3/Eigen/Geometry>
 #include <iostream>
 #include <unordered_map>
 

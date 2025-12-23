@@ -54,11 +54,11 @@
       <param name="rhoOmega" value="100000.0"/>
       <param name="rhoPerchingCollision" value="1000000.0"/>
 
-      <param name="perching_px" value="0.5"/>
+      <param name="perching_px" value="0.0"/>
       <param name="perching_py" value="0.0"/>
       <!-- <param name="perching_pz" value="1.0"/> -->
       <!-- <param name="perching_pz" value="1.5"/> -->
-      <param name="perching_pz" value="2.0"/>
+      <param name="perching_pz" value="5.0"/>
       <param name="perching_vx" value="2.0"/>
       <param name="perching_vy" value="0.0"/>
       <param name="perching_vz" value="0.0"/>
@@ -69,7 +69,7 @@
       <!-- <param name="perching_theta" value="-0.0"/> -->
       <!-- <param name="perching_theta" value="0.5"/> -->
       <!-- <param name="perching_theta" value="0.5"/> -->
-      <param name="perching_theta" value="-1.5708"/>
+      <param name="perching_theta" value="0"/>
       <!-- <param name="perching_theta" value="-3"/> -->
 
       <param name="replan" value="false"/>

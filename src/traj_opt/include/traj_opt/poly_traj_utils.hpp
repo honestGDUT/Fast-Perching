@@ -20,7 +20,7 @@
 
 #pragma once
 
-#include <Eigen/Eigen>
+#include <eigen3/Eigen/Eigen>
 #include <cmath>
 #include <vector>
 

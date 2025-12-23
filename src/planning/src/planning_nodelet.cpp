@@ -6,7 +6,7 @@
 #include <std_msgs/Empty.h>
 #include <traj_opt/traj_opt.h>
 
-#include <Eigen/Core>
+#include <eigen3/Eigen/Core>
 #include <atomic>
 #include <thread>
 #include <vis_utils/vis_utils.hpp>
@@ -67,7 +67,7 @@ class Nodelet : public nodelet::Nodelet {
     iniState.setZero();
     iniState.col(0).x() = 0.0;
     iniState.col(0).y() = 0.0;
-    iniState.col(0).z() = 2.0;
+    iniState.col(0).z() = 7.0;
     iniState.col(1) = perching_v_;
     target_p = perching_p_;
     target_v = perching_v_;
