@@ -16,6 +16,36 @@
       <param name="platform_r" value="1.0"/>
     </node>
 
+    <!-- Virtual (geometry-based) camera: generates a moderate-size image and a simple detection result.
+         Output topics (private):
+           /drone0/virtual_camera/image
+           /drone0/virtual_camera/camera_info
+           /drone0/virtual_camera/detection (Marker TEXT)
+         Frames:
+           world -> camera (published by this node)
+     -->
+    <node pkg="virtual_camera" name="virtual_camera" type="virtual_camera_node" output="screen">
+      <!-- planning publishes target at: /drone0/planning/target_odom -->
+      <param name="target_odom_topic" value="/drone0/planning/target_odom"/>
+      <param name="world_frame" value="world"/>
+      <param name="camera_frame" value="camera"/>
+
+      <!-- moderate image size -->
+      <param name="width" value="640"/>
+      <param name="height" value="480"/>
+      <!-- simple intrinsics -->
+      <param name="fx" value="420"/>
+      <param name="fy" value="420"/>
+      <!-- camera pose in world (can be tuned) -->
+      <param name="cam_px" value="0.0"/>
+      <param name="cam_py" value="0.0"/>
+      <param name="cam_pz" value="7.0"/>
+      <param name="cam_qw" value="1.0"/>
+      <param name="cam_qx" value="0.0"/>
+      <param name="cam_qy" value="0.0"/>
+      <param name="cam_qz" value="0.0"/>
+    </node>
+
     <node pkg="nodelet" type="nodelet" name="manager" args="manager" output="screen">
       <param name="num_worker_threads" value="16"/>
     </node>

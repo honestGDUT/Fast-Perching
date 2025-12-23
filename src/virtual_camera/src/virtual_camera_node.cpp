@@ -1,0 +1,287 @@
+#include <geometry_msgs/PointStamped.h>
+#include <nav_msgs/Odometry.h>
+#include <ros/ros.h>
+#include <sensor_msgs/CameraInfo.h>
+#include <sensor_msgs/Image.h>
+#include <tf2/LinearMath/Quaternion.h>
+#include <tf2_geometry_msgs/tf2_geometry_msgs.h>
+#include <tf2_ros/transform_listener.h>
+#include <visualization_msgs/Marker.h>
+
+#include <algorithm>
+#include <cmath>
+#include <string>
+#include <vector>
+
+namespace {
+inline int clampInt(int v, int lo, int hi) {
+  return std::max(lo, std::min(hi, v));
+}
+
+struct Vec3 {
+  double x{0}, y{0}, z{0};
+};
+
+}  // namespace
+
+class VirtualCameraNode {
+ public:
+  VirtualCameraNode() : pnh_("~"), tf_listener_(tf_buffer_) {
+    // Topics
+    pnh_.param<std::string>("target_odom_topic", target_odom_topic_, std::string("/drone0/planning/target_odom"));
+
+    // Camera frames
+    pnh_.param<std::string>("camera_frame", camera_frame_, std::string("camera"));
+    pnh_.param<std::string>("world_frame", world_frame_, std::string("world"));
+
+    // Image params (moderate size by default)
+    pnh_.param<int>("width", width_, 640);
+    pnh_.param<int>("height", height_, 480);
+    pnh_.param<double>("fx", fx_, 420.0);
+    pnh_.param<double>("fy", fy_, 420.0);
+    pnh_.param<double>("cx", cx_, width_ / 2.0);
+    pnh_.param<double>("cy", cy_, height_ / 2.0);
+
+    pnh_.param<double>("max_depth", max_depth_, 20.0);
+    pnh_.param<int>("rate", rate_hz_, 20);
+
+    // Detection appearance
+    pnh_.param<int>("bbox_half_size_px", bbox_half_size_px_, 18);
+
+    // Camera pose mode
+    pnh_.param<bool>("publish_camera_tf", publish_camera_tf_, true);
+    pnh_.param<double>("cam_px", cam_p_.x, 0.0);
+    pnh_.param<double>("cam_py", cam_p_.y, 0.0);
+    pnh_.param<double>("cam_pz", cam_p_.z, 7.0);
+    pnh_.param<double>("cam_qw", cam_q_wxyz_[0], 1.0);
+    pnh_.param<double>("cam_qx", cam_q_wxyz_[1], 0.0);
+    pnh_.param<double>("cam_qy", cam_q_wxyz_[2], 0.0);
+    pnh_.param<double>("cam_qz", cam_q_wxyz_[3], 0.0);
+
+    // ROS I/O
+    target_sub_ = nh_.subscribe(target_odom_topic_, 10, &VirtualCameraNode::targetCb, this, ros::TransportHints().tcpNoDelay());
+    img_pub_ = pnh_.advertise<sensor_msgs::Image>("image", 1);
+    info_pub_ = pnh_.advertise<sensor_msgs::CameraInfo>("camera_info", 1);
+    det_pub_ = pnh_.advertise<visualization_msgs::Marker>("detection", 1);
+
+    timer_ = nh_.createTimer(ros::Duration(1.0 / std::max(1, rate_hz_)), &VirtualCameraNode::onTimer, this);
+
+    ROS_INFO("virtual_camera_node: target=%s, frames world=%s camera=%s, image=%dx%d", target_odom_topic_.c_str(),
+             world_frame_.c_str(), camera_frame_.c_str(), width_, height_);
+  }
+
+ private:
+  void targetCb(const nav_msgs::Odometry::ConstPtr& msg) {
+    last_target_ = *msg;
+    have_target_ = true;
+  }
+
+  void publishCameraTf(ros::Time stamp) {
+    if (!publish_camera_tf_) {
+      return;
+    }
+
+    geometry_msgs::TransformStamped ts;
+    ts.header.stamp = stamp;
+    ts.header.frame_id = world_frame_;
+    ts.child_frame_id = camera_frame_;
+    ts.transform.translation.x = cam_p_.x;
+    ts.transform.translation.y = cam_p_.y;
+    ts.transform.translation.z = cam_p_.z;
+    ts.transform.rotation.w = cam_q_wxyz_[0];
+    ts.transform.rotation.x = cam_q_wxyz_[1];
+    ts.transform.rotation.y = cam_q_wxyz_[2];
+    ts.transform.rotation.z = cam_q_wxyz_[3];
+
+    tf_broadcaster_.sendTransform(ts);
+  }
+
+  bool projectWorldPointToPixel(const geometry_msgs::Point& p_w, ros::Time stamp, double& u, double& v, double& z) {
+    geometry_msgs::PointStamped pw, pc;
+    pw.header.frame_id = world_frame_;
+    pw.header.stamp = stamp;
+    pw.point = p_w;
+
+    try {
+      pc = tf_buffer_.transform(pw, camera_frame_, ros::Duration(0.02));
+    } catch (const tf2::TransformException& ex) {
+      ROS_WARN_THROTTLE(1.0, "virtual_camera_node: TF transform failed: %s", ex.what());
+      return false;
+    }
+
+    // Pinhole camera model: camera frame uses +Z forward, +X right, +Y down/up doesn't matter if consistent.
+    // Here we assume +Z forward.
+    const double X = pc.point.x;
+    const double Y = pc.point.y;
+    const double Z = pc.point.z;
+
+    if (Z <= 0.05 || Z > max_depth_) {
+      return false;
+    }
+
+    u = fx_ * (X / Z) + cx_;
+    v = fy_ * (Y / Z) + cy_;
+    z = Z;
+    return true;
+  }
+
+  void drawRect(std::vector<uint8_t>& img, int w, int h, int cx, int cy, int half, uint8_t r, uint8_t g, uint8_t b) {
+    const int x0 = clampInt(cx - half, 0, w - 1);
+    const int x1 = clampInt(cx + half, 0, w - 1);
+    const int y0 = clampInt(cy - half, 0, h - 1);
+    const int y1 = clampInt(cy + half, 0, h - 1);
+
+    auto setPix = [&](int x, int y) {
+      const size_t idx = static_cast<size_t>((y * w + x) * 3);
+      img[idx + 0] = r;
+      img[idx + 1] = g;
+      img[idx + 2] = b;
+    };
+
+    for (int x = x0; x <= x1; ++x) {
+      setPix(x, y0);
+      setPix(x, y1);
+    }
+    for (int y = y0; y <= y1; ++y) {
+      setPix(x0, y);
+      setPix(x1, y);
+    }
+  }
+
+  void onTimer(const ros::TimerEvent&) {
+    const ros::Time stamp = ros::Time::now();
+
+    // Provide camera TF (static-like but timestamped)
+    publishCameraTf(stamp);
+
+    // Build a plain background image
+    std::vector<uint8_t> img(static_cast<size_t>(width_ * height_ * 3), 20);
+
+    // Optional grid (light)
+    for (int y = 0; y < height_; y += 40) {
+      for (int x = 0; x < width_; ++x) {
+        const size_t idx = static_cast<size_t>((y * width_ + x) * 3);
+        img[idx + 0] = 35;
+        img[idx + 1] = 35;
+        img[idx + 2] = 35;
+      }
+    }
+    for (int x = 0; x < width_; x += 40) {
+      for (int y = 0; y < height_; ++y) {
+        const size_t idx = static_cast<size_t>((y * width_ + x) * 3);
+        img[idx + 0] = 35;
+        img[idx + 1] = 35;
+        img[idx + 2] = 35;
+      }
+    }
+
+    bool detected = false;
+    int px = -1, py = -1;
+    double depth = 0;
+
+    if (have_target_) {
+      geometry_msgs::Point p_w;
+      p_w.x = last_target_.pose.pose.position.x;
+      p_w.y = last_target_.pose.pose.position.y;
+      p_w.z = last_target_.pose.pose.position.z;
+
+      double u = 0, v = 0, z = 0;
+      if (projectWorldPointToPixel(p_w, stamp, u, v, z)) {
+        px = static_cast<int>(std::round(u));
+        py = static_cast<int>(std::round(v));
+        depth = z;
+        if (px >= 0 && px < width_ && py >= 0 && py < height_) {
+          detected = true;
+          drawRect(img, width_, height_, px, py, bbox_half_size_px_, 255, 50, 50);
+        }
+      }
+    }
+
+    // Publish Image
+    sensor_msgs::Image out;
+    out.header.stamp = stamp;
+    out.header.frame_id = camera_frame_;
+    out.height = height_;
+    out.width = width_;
+    out.encoding = "rgb8";
+    out.is_bigendian = false;
+    out.step = width_ * 3;
+    out.data = std::move(img);
+    img_pub_.publish(out);
+
+    // Publish CameraInfo
+    sensor_msgs::CameraInfo info;
+    info.header = out.header;
+    info.height = height_;
+    info.width = width_;
+    info.distortion_model = "plumb_bob";
+    info.D.assign(5, 0.0);
+    info.K = {fx_, 0.0, cx_, 0.0, fy_, cy_, 0.0, 0.0, 1.0};
+    info.R = {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
+    info.P = {fx_, 0.0, cx_, 0.0, 0.0, fy_, cy_, 0.0, 0.0, 0.0, 1.0, 0.0};
+    info_pub_.publish(info);
+
+    // Publish a simple marker for detection result
+    visualization_msgs::Marker mk;
+    mk.header.frame_id = camera_frame_;
+    mk.header.stamp = stamp;
+    mk.ns = "virtual_camera";
+    mk.id = 0;
+    mk.type = visualization_msgs::Marker::TEXT_VIEW_FACING;
+    mk.action = visualization_msgs::Marker::ADD;
+    mk.pose.orientation.w = 1.0;
+    mk.scale.z = 0.3;
+    mk.color.a = 1.0;
+    mk.color.r = detected ? 0.2 : 1.0;
+    mk.color.g = detected ? 1.0 : 0.2;
+    mk.color.b = 0.2;
+    mk.pose.position.z = 1.0;
+
+    if (detected) {
+      mk.text = "DETECTED target at (u,v)= (" + std::to_string(px) + "," + std::to_string(py) + ") z=" + std::to_string(depth);
+    } else {
+      mk.text = "NO target";
+    }
+    det_pub_.publish(mk);
+  }
+
+ private:
+  ros::NodeHandle nh_;
+  ros::NodeHandle pnh_;
+
+  ros::Subscriber target_sub_;
+  ros::Publisher img_pub_;
+  ros::Publisher info_pub_;
+  ros::Publisher det_pub_;
+
+  ros::Timer timer_;
+
+  tf2_ros::Buffer tf_buffer_;
+  tf2_ros::TransformListener tf_listener_;
+  tf2_ros::TransformBroadcaster tf_broadcaster_;
+
+  std::string target_odom_topic_;
+  std::string camera_frame_;
+  std::string world_frame_;
+
+  int width_{640};
+  int height_{480};
+  double fx_{420.0}, fy_{420.0}, cx_{320.0}, cy_{240.0};
+  double max_depth_{20.0};
+  int rate_hz_{20};
+  int bbox_half_size_px_{18};
+
+  bool publish_camera_tf_{true};
+  Vec3 cam_p_;
+  double cam_q_wxyz_[4]{1.0, 0.0, 0.0, 0.0};
+
+  nav_msgs::Odometry last_target_;
+  bool have_target_{false};
+};
+
+int main(int argc, char** argv) {
+  ros::init(argc, argv, "virtual_camera_node");
+  VirtualCameraNode node;
+  ros::spin();
+  return 0;
+}
