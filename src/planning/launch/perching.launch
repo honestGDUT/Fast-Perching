@@ -108,6 +108,11 @@
       <param name="replan" value="false"/>
       <param name="pause_debug" value="false"/>
 
+  <!-- continuously-published target reset behavior -->
+  <param name="target_reset_radius" value="15.0"/>
+  <!-- true: distance to world origin; false: distance to initial perching_p -->
+  <param name="target_reset_center_origin" value="true"/>
+
     </node>
 
   </group>

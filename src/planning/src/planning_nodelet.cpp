@@ -42,6 +42,11 @@ class Nodelet : public nodelet::Nodelet {
   Eigen::Vector3d target_p_, target_v_;
   Eigen::Quaterniond land_q_{1, 0, 0, 0};
   ros::Time target_last_stamp_;
+  Eigen::Vector3d target_init_p_;
+
+  // target reset config
+  double target_reset_radius_{15.0};
+  bool reset_center_origin_{true};
 
   Trajectory traj_poly_;
   ros::Time replan_stamp_;
@@ -68,6 +73,13 @@ class Nodelet : public nodelet::Nodelet {
     // Constant-velocity target motion (can be changed by perching_v_ params)
     if (dt > 0 && dt < 1.0) {
       target_p_ = target_p_ + target_v_ * dt;
+    }
+
+    // Reset motion when target goes too far (to keep it in a bounded area)
+    Eigen::Vector3d center = reset_center_origin_ ? Eigen::Vector3d::Zero() : target_init_p_;
+    if ((target_p_ - center).norm() > target_reset_radius_) {
+      target_p_ = target_init_p_;
+      target_last_stamp_ = now;
     }
 
     nav_msgs::Odometry msg;
@@ -273,9 +285,14 @@ class Nodelet : public nodelet::Nodelet {
     nh.getParam("perching_axis_z", perching_axis_.z());
     nh.getParam("perching_theta", perching_theta_);
 
+  // target reset params
+  nh.param("target_reset_radius", target_reset_radius_, 15.0);
+  nh.param("target_reset_center_origin", reset_center_origin_, true);
+
     // init continuous target state
     target_p_ = perching_p_;
     target_v_ = perching_v_;
+  target_init_p_ = perching_p_;
     {
       Eigen::Quaterniond target_q(1, 0, 0, 0);
       Eigen::Vector3d axis = perching_axis_.normalized();
