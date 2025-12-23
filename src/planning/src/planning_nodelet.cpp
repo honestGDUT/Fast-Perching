@@ -20,6 +20,7 @@ class Nodelet : public nodelet::Nodelet {
   std::thread initThread_;
   ros::Subscriber triger_sub_;
   ros::Timer plan_timer_;
+  ros::Timer target_timer_;
 
   std::shared_ptr<vis_utils::VisUtils> visPtr_;
   std::shared_ptr<traj_opt::TrajOpt> trajOptPtr_;
@@ -37,6 +38,11 @@ class Nodelet : public nodelet::Nodelet {
   Eigen::Vector3d perching_p_, perching_v_, perching_axis_;
   double perching_theta_;
 
+  // continuously published target state
+  Eigen::Vector3d target_p_, target_v_;
+  Eigen::Quaterniond land_q_{1, 0, 0, 0};
+  ros::Time target_last_stamp_;
+
   Trajectory traj_poly_;
   ros::Time replan_stamp_;
   int traj_id_ = 0;
@@ -46,6 +52,36 @@ class Nodelet : public nodelet::Nodelet {
   int plan_hz_ = 10;
 
   std::atomic_bool triger_received_ = ATOMIC_VAR_INIT(false);
+
+  void target_timer_callback(const ros::TimerEvent& /*event*/) {
+    if (!visPtr_) {
+      return;
+    }
+
+    const ros::Time now = ros::Time::now();
+    if (target_last_stamp_.isZero()) {
+      target_last_stamp_ = now;
+    }
+    const double dt = (now - target_last_stamp_).toSec();
+    target_last_stamp_ = now;
+
+    // Constant-velocity target motion (can be changed by perching_v_ params)
+    if (dt > 0 && dt < 1.0) {
+      target_p_ = target_p_ + target_v_ * dt;
+    }
+
+    nav_msgs::Odometry msg;
+    msg.header.frame_id = "world";
+    msg.header.stamp = now;
+    msg.pose.pose.position.x = target_p_.x();
+    msg.pose.pose.position.y = target_p_.y();
+    msg.pose.pose.position.z = target_p_.z();
+    msg.pose.pose.orientation.w = land_q_.w();
+    msg.pose.pose.orientation.x = land_q_.x();
+    msg.pose.pose.orientation.y = land_q_.y();
+    msg.pose.pose.orientation.z = land_q_.z();
+    visPtr_->pub_msg(msg, "target_odom");
+  }
 
   void triger_callback(const geometry_msgs::PoseStampedConstPtr& msgPtr) {
     goal_ << msgPtr->pose.position.x, msgPtr->pose.position.y, 1.0;
@@ -60,29 +96,17 @@ class Nodelet : public nodelet::Nodelet {
     iniState.setZero(3, 4);
     bool generate_new_traj_success = false;
     Trajectory traj;
-    Eigen::Vector3d target_p, target_v;
-    Eigen::Quaterniond target_q;
-    Eigen::Quaterniond land_q(1, 0, 0, 0);
+  Eigen::Vector3d target_p, target_v;
+  Eigen::Quaterniond land_q = land_q_;
 
     iniState.setZero();
     iniState.col(0).x() = 0.0;
     iniState.col(0).y() = 0.0;
     iniState.col(0).z() = 7.0;
     iniState.col(1) = perching_v_;
-    target_p = perching_p_;
-    target_v = perching_v_;
-    target_q.x() = 0.0;
-    target_q.y() = 0.0;
-    target_q.z() = 0.0;
-    target_q.w() = 1.0;
-
-    Eigen::Vector3d axis = perching_axis_.normalized();
-    double theta = perching_theta_ * 0.5;
-    land_q.w() = cos(theta);
-    land_q.x() = axis.x() * sin(theta);
-    land_q.y() = axis.y() * sin(theta);
-    land_q.z() = axis.z() * sin(theta);
-    land_q = target_q * land_q;
+  // Take current continuously-updated target as the target of this planning round
+  target_p = target_p_;
+  target_v = target_v_;
 
     std::cout << "iniState: \n"
               << iniState << std::endl;
@@ -204,16 +228,9 @@ class Nodelet : public nodelet::Nodelet {
       // Eigen::Vector3d fake_target_v = target_v * (1.0 + 0.5 * sin(1e6 * t));
       // target_p = target_p + fake_target_v * dt;
       // target_v *= 1.0001;
-      target_p = target_p + target_v * dt;
-      msg.pose.pose.position.x = target_p.x();
-      msg.pose.pose.position.y = target_p.y();
-      msg.pose.pose.position.z = target_p.z();
-      msg.pose.pose.orientation.w = land_q.w();
-      msg.pose.pose.orientation.x = land_q.x();
-      msg.pose.pose.orientation.y = land_q.y();
-      msg.pose.pose.orientation.z = land_q.z();
-      msg.header.stamp = ros::Time::now();
-      visPtr_->pub_msg(msg, "target_odom");
+      // target_odom is published by target_timer_callback continuously
+      target_p_ = target_p_ + target_v_ * dt;
+      target_p = target_p_;
       if (trajOptPtr_->check_collilsion(p, a, target_p)) {
         std::cout << "collide!  t: " << t << std::endl;
       }
@@ -256,10 +273,28 @@ class Nodelet : public nodelet::Nodelet {
     nh.getParam("perching_axis_z", perching_axis_.z());
     nh.getParam("perching_theta", perching_theta_);
 
+    // init continuous target state
+    target_p_ = perching_p_;
+    target_v_ = perching_v_;
+    {
+      Eigen::Quaterniond target_q(1, 0, 0, 0);
+      Eigen::Vector3d axis = perching_axis_.normalized();
+      double theta = perching_theta_ * 0.5;
+      Eigen::Quaterniond dq;
+      dq.w() = cos(theta);
+      dq.x() = axis.x() * sin(theta);
+      dq.y() = axis.y() * sin(theta);
+      dq.z() = axis.z() * sin(theta);
+      land_q_ = target_q * dq;
+    }
+    target_last_stamp_ = ros::Time::now();
+
     visPtr_ = std::make_shared<vis_utils::VisUtils>(nh);
     trajOptPtr_ = std::make_shared<traj_opt::TrajOpt>(nh);
 
     plan_timer_ = nh.createTimer(ros::Duration(1.0 / plan_hz_), &Nodelet::debug_timer_callback, this);
+  // publish target_odom continuously (independent of trigger)
+  target_timer_ = nh.createTimer(ros::Duration(0.02), &Nodelet::target_timer_callback, this);
 
     triger_sub_ = nh.subscribe<geometry_msgs::PoseStamped>("triger", 10, &Nodelet::triger_callback, this, ros::TransportHints().tcpNoDelay());
     ROS_WARN("Planning node initialized!");
