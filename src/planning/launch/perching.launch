@@ -36,6 +36,9 @@
       <!-- simple intrinsics -->
       <param name="fx" value="420"/>
       <param name="fy" value="420"/>
+
+  <!-- projection axis convention: x (default) means camera looks along +X -->
+  <param name="forward_axis" value="x"/>
       <!-- camera pose in world (can be tuned) -->
       <param name="cam_px" value="0.0"/>
       <param name="cam_py" value="0.0"/>

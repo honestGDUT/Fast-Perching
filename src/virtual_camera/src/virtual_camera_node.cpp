@@ -59,11 +59,17 @@ class VirtualCameraNode {
     pnh_.param<double>("cam_qy", cam_q_wxyz_[2], 0.0);
     pnh_.param<double>("cam_qz", cam_q_wxyz_[3], 0.0);
 
+  // Camera axis convention for projection.
+  // - "x": camera looks along +X (common in robotics body frame)
+  // - "z": camera looks along +Z (common in pinhole camera models)
+  pnh_.param<std::string>("forward_axis", forward_axis_, std::string("x"));
+
     // ROS I/O
     target_sub_ = nh_.subscribe(target_odom_topic_, 10, &VirtualCameraNode::targetCb, this, ros::TransportHints().tcpNoDelay());
     img_pub_ = pnh_.advertise<sensor_msgs::Image>("image", 1);
     info_pub_ = pnh_.advertise<sensor_msgs::CameraInfo>("camera_info", 1);
     det_pub_ = pnh_.advertise<visualization_msgs::Marker>("detection", 1);
+  fov_pub_ = pnh_.advertise<visualization_msgs::Marker>("fov", 1);
 
     timer_ = nh_.createTimer(ros::Duration(1.0 / std::max(1, rate_hz_)), &VirtualCameraNode::onTimer, this);
 
@@ -110,11 +116,20 @@ class VirtualCameraNode {
       return false;
     }
 
-    // Pinhole camera model: camera frame uses +Z forward, +X right, +Y down/up doesn't matter if consistent.
-    // Here we assume +Z forward.
-    const double X = pc.point.x;
-    const double Y = pc.point.y;
-    const double Z = pc.point.z;
+    // Pinhole camera model with configurable forward axis.
+    // If forward_axis_ == "x": use +X as optical axis, +Y as left/right, +Z as up/down.
+    // If forward_axis_ == "z": use +Z as optical axis (classic computer vision convention).
+    double X = 0, Y = 0, Z = 0;
+    if (forward_axis_ == "z") {
+      X = pc.point.x;
+      Y = pc.point.y;
+      Z = pc.point.z;
+    } else {
+      // default: +X forward
+      Z = pc.point.x;   // depth
+      X = pc.point.y;   // horizontal
+      Y = pc.point.z;   // vertical
+    }
 
     if (Z <= 0.05 || Z > max_depth_) {
       return false;
@@ -149,11 +164,88 @@ class VirtualCameraNode {
     }
   }
 
+  void publishFovMarker(ros::Time stamp) {
+    // Draw a simple wireframe frustum in camera frame.
+    // Use intrinsics to compute FOV rays at a fixed depth.
+    const double d = 2.0;  // meters
+    const double x0 = 0.0;
+    const double y0 = 0.0;
+
+    // corners in pixel
+    const double u0 = 0.0, v0 = 0.0;
+    const double u1 = static_cast<double>(width_ - 1);
+    const double v1 = static_cast<double>(height_ - 1);
+
+    auto rayAt = [&](double u, double v) -> geometry_msgs::Point {
+      // Convert pixel to normalized ray and scale to depth d.
+      const double xn = (u - cx_) / fx_;
+      const double yn = (v - cy_) / fy_;
+
+      geometry_msgs::Point p;
+      if (forward_axis_ == "z") {
+        p.x = xn * d;
+        p.y = yn * d;
+        p.z = d;
+      } else {
+        // +X forward
+        p.x = d;
+        p.y = xn * d;
+        p.z = yn * d;
+      }
+      return p;
+    };
+
+    const geometry_msgs::Point c00 = rayAt(u0, v0);
+    const geometry_msgs::Point c10 = rayAt(u1, v0);
+    const geometry_msgs::Point c11 = rayAt(u1, v1);
+    const geometry_msgs::Point c01 = rayAt(u0, v1);
+
+    geometry_msgs::Point origin;
+    origin.x = x0;
+    origin.y = y0;
+    origin.z = 0.0;
+
+    visualization_msgs::Marker mk;
+    mk.header.frame_id = camera_frame_;
+    mk.header.stamp = stamp;
+    mk.ns = "virtual_camera_fov";
+    mk.id = 0;
+    mk.type = visualization_msgs::Marker::LINE_LIST;
+    mk.action = visualization_msgs::Marker::ADD;
+    mk.pose.orientation.w = 1.0;
+    mk.scale.x = 0.02;
+    mk.color.a = 1.0;
+    mk.color.r = 0.0;
+    mk.color.g = 1.0;
+    mk.color.b = 1.0;
+
+    auto addEdge = [&](const geometry_msgs::Point& a, const geometry_msgs::Point& b) {
+      mk.points.push_back(a);
+      mk.points.push_back(b);
+    };
+
+    // origin to corners
+    addEdge(origin, c00);
+    addEdge(origin, c10);
+    addEdge(origin, c11);
+    addEdge(origin, c01);
+    // outer rectangle
+    addEdge(c00, c10);
+    addEdge(c10, c11);
+    addEdge(c11, c01);
+    addEdge(c01, c00);
+
+    fov_pub_.publish(mk);
+  }
+
   void onTimer(const ros::TimerEvent&) {
     const ros::Time stamp = ros::Time::now();
 
     // Provide camera TF (static-like but timestamped)
     publishCameraTf(stamp);
+
+  // Publish camera frustum
+  publishFovMarker(stamp);
 
     // Build a plain background image
     std::vector<uint8_t> img(static_cast<size_t>(width_ * height_ * 3), 20);
@@ -254,6 +346,7 @@ class VirtualCameraNode {
   ros::Publisher img_pub_;
   ros::Publisher info_pub_;
   ros::Publisher det_pub_;
+  ros::Publisher fov_pub_;
 
   ros::Timer timer_;
 
@@ -264,6 +357,7 @@ class VirtualCameraNode {
   std::string target_odom_topic_;
   std::string camera_frame_;
   std::string world_frame_;
+  std::string forward_axis_{"x"};
 
   int width_{640};
   int height_{480};
