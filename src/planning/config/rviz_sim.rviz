@@ -136,6 +136,14 @@ Visualization Manager:
                 {}
               Queue Size: 100
               Value: false
+            - Class: rviz/Marker
+              Enabled: true
+              Marker Topic: /drone0/virtual_camera/fov
+              Name: virtual_camera_fov
+              Namespaces:
+                virtual_camera_fov: true
+              Queue Size: 10
+              Value: true
           Enabled: true
           Name: odom_vis
         - Class: rviz/Group

@@ -4,6 +4,8 @@
 #include <sensor_msgs/CameraInfo.h>
 #include <sensor_msgs/Image.h>
 #include <tf2/LinearMath/Quaternion.h>
+#include <tf2/LinearMath/Transform.h>
+#include <tf2/LinearMath/Vector3.h>
 #include <tf2_geometry_msgs/tf2_geometry_msgs.h>
 #include <tf2_ros/transform_broadcaster.h>
 #include <tf2_ros/transform_listener.h>
@@ -51,6 +53,20 @@ class VirtualCameraNode {
 
     // Camera pose mode
     pnh_.param<bool>("publish_camera_tf", publish_camera_tf_, true);
+
+  // Follow UAV/body pose from an odometry topic (recommended for moving camera/FOV).
+  // If enabled, the node computes world->camera as: world->body (from odom) * body->camera (extrinsics below).
+  pnh_.param<bool>("follow_odom", follow_odom_, true);
+  pnh_.param<std::string>("follow_odom_topic", follow_odom_topic_, std::string("/drone0/odom"));
+  pnh_.param<bool>("use_odom_orientation", use_odom_orientation_, true);
+  pnh_.param<double>("body_to_cam_px", body_to_cam_p_.x, 0.0);
+  pnh_.param<double>("body_to_cam_py", body_to_cam_p_.y, 0.0);
+  pnh_.param<double>("body_to_cam_pz", body_to_cam_p_.z, 0.0);
+  pnh_.param<double>("body_to_cam_qw", body_to_cam_q_wxyz_[0], 1.0);
+  pnh_.param<double>("body_to_cam_qx", body_to_cam_q_wxyz_[1], 0.0);
+  pnh_.param<double>("body_to_cam_qy", body_to_cam_q_wxyz_[2], 0.0);
+  pnh_.param<double>("body_to_cam_qz", body_to_cam_q_wxyz_[3], 0.0);
+
     pnh_.param<double>("cam_px", cam_p_.x, 0.0);
     pnh_.param<double>("cam_py", cam_p_.y, 0.0);
     pnh_.param<double>("cam_pz", cam_p_.z, 7.0);
@@ -66,6 +82,10 @@ class VirtualCameraNode {
 
     // ROS I/O
     target_sub_ = nh_.subscribe(target_odom_topic_, 10, &VirtualCameraNode::targetCb, this, ros::TransportHints().tcpNoDelay());
+    if (follow_odom_) {
+      follow_odom_sub_ = nh_.subscribe(follow_odom_topic_, 10, &VirtualCameraNode::followOdomCb, this,
+                                      ros::TransportHints().tcpNoDelay());
+    }
     img_pub_ = pnh_.advertise<sensor_msgs::Image>("image", 1);
     info_pub_ = pnh_.advertise<sensor_msgs::CameraInfo>("camera_info", 1);
     det_pub_ = pnh_.advertise<visualization_msgs::Marker>("detection", 1);
@@ -83,8 +103,49 @@ class VirtualCameraNode {
     have_target_ = true;
   }
 
+  void followOdomCb(const nav_msgs::Odometry::ConstPtr& msg) {
+    last_body_odom_ = *msg;
+    have_body_odom_ = true;
+  }
+
   void publishCameraTf(ros::Time stamp) {
     if (!publish_camera_tf_) {
+      return;
+    }
+
+    if (follow_odom_ && have_body_odom_) {
+      // Build T_world_body from odom
+      tf2::Transform T_w_b;
+      const auto& bp = last_body_odom_.pose.pose.position;
+      const auto& bq = last_body_odom_.pose.pose.orientation;
+      tf2::Quaternion q_w_b(bq.x, bq.y, bq.z, bq.w);
+      if (!use_odom_orientation_) {
+        q_w_b.setRPY(0.0, 0.0, 0.0);
+      }
+      T_w_b.setOrigin(tf2::Vector3(bp.x, bp.y, bp.z));
+      T_w_b.setRotation(q_w_b);
+
+      // Build T_body_camera from extrinsics
+      tf2::Transform T_b_c;
+      tf2::Quaternion q_b_c(body_to_cam_q_wxyz_[1], body_to_cam_q_wxyz_[2], body_to_cam_q_wxyz_[3], body_to_cam_q_wxyz_[0]);
+      T_b_c.setOrigin(tf2::Vector3(body_to_cam_p_.x, body_to_cam_p_.y, body_to_cam_p_.z));
+      T_b_c.setRotation(q_b_c);
+
+      const tf2::Transform T_w_c = T_w_b * T_b_c;
+
+      geometry_msgs::TransformStamped ts;
+      ts.header.stamp = stamp;
+      ts.header.frame_id = world_frame_;
+      ts.child_frame_id = camera_frame_;
+      ts.transform.translation.x = T_w_c.getOrigin().x();
+      ts.transform.translation.y = T_w_c.getOrigin().y();
+      ts.transform.translation.z = T_w_c.getOrigin().z();
+      const tf2::Quaternion q = T_w_c.getRotation();
+      ts.transform.rotation.x = q.x();
+      ts.transform.rotation.y = q.y();
+      ts.transform.rotation.z = q.z();
+      ts.transform.rotation.w = q.w();
+      tf_broadcaster_.sendTransform(ts);
       return;
     }
 
@@ -343,6 +404,7 @@ class VirtualCameraNode {
   ros::NodeHandle pnh_;
 
   ros::Subscriber target_sub_;
+  ros::Subscriber follow_odom_sub_;
   ros::Publisher img_pub_;
   ros::Publisher info_pub_;
   ros::Publisher det_pub_;
@@ -367,11 +429,21 @@ class VirtualCameraNode {
   int bbox_half_size_px_{18};
 
   bool publish_camera_tf_{true};
+
+  bool follow_odom_{true};
+  std::string follow_odom_topic_{"/drone0/odom"};
+  bool use_odom_orientation_{true};
+  Vec3 body_to_cam_p_;
+  double body_to_cam_q_wxyz_[4]{1.0, 0.0, 0.0, 0.0};
+
   Vec3 cam_p_;
   double cam_q_wxyz_[4]{1.0, 0.0, 0.0, 0.0};
 
   nav_msgs::Odometry last_target_;
   bool have_target_{false};
+
+  nav_msgs::Odometry last_body_odom_;
+  bool have_body_odom_{false};
 };
 
 int main(int argc, char** argv) {

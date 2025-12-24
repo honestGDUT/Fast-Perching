@@ -44,10 +44,6 @@ class Nodelet : public nodelet::Nodelet {
   ros::Time target_last_stamp_;
   Eigen::Vector3d target_init_p_;
 
-  // target reset config
-  double target_reset_radius_{15.0};
-  bool reset_center_origin_{true};
-
   Trajectory traj_poly_;
   ros::Time replan_stamp_;
   int traj_id_ = 0;
@@ -57,6 +53,7 @@ class Nodelet : public nodelet::Nodelet {
   int plan_hz_ = 10;
 
   std::atomic_bool triger_received_ = ATOMIC_VAR_INIT(false);
+  bool move_target_on_trigger_{true};
 
   void target_timer_callback(const ros::TimerEvent& /*event*/) {
     if (!visPtr_) {
@@ -70,16 +67,14 @@ class Nodelet : public nodelet::Nodelet {
     const double dt = (now - target_last_stamp_).toSec();
     target_last_stamp_ = now;
 
-    // Constant-velocity target motion (can be changed by perching_v_ params)
-    if (dt > 0 && dt < 1.0) {
-      target_p_ = target_p_ + target_v_ * dt;
-    }
-
-    // Reset motion when target goes too far (to keep it in a bounded area)
-    Eigen::Vector3d center = reset_center_origin_ ? Eigen::Vector3d::Zero() : target_init_p_;
-    if ((target_p_ - center).norm() > target_reset_radius_) {
-      target_p_ = target_init_p_;
-      target_last_stamp_ = now;
+    // Keep publishing target_odom so RViz can load it.
+    // But only start moving after trigger (if enabled).
+    const bool allow_move = (!move_target_on_trigger_) || triger_received_.load();
+    if (allow_move) {
+      // Constant-velocity target motion (can be changed by perching_v_ params)
+      if (dt > 0 && dt < 1.0) {
+        target_p_ = target_p_ + target_v_ * dt;
+      }
     }
 
     nav_msgs::Odometry msg;
@@ -97,7 +92,13 @@ class Nodelet : public nodelet::Nodelet {
 
   void triger_callback(const geometry_msgs::PoseStampedConstPtr& msgPtr) {
     goal_ << msgPtr->pose.position.x, msgPtr->pose.position.y, 1.0;
+
+    // Each trigger starts a new target run from the initial position.
+    target_p_ = target_init_p_;
+
     triger_received_ = true;
+    // Reset target timing so it starts moving smoothly after trigger.
+    target_last_stamp_ = ros::Time::now();
   }
 
   void debug_timer_callback(const ros::TimerEvent& event) {
@@ -236,13 +237,13 @@ class Nodelet : public nodelet::Nodelet {
         visPtr_->visualize_traj(traj, "traj");
         visPtr_->pub_msg(msg, "odom");
       }
-      // target
+  // target
       // Eigen::Vector3d fake_target_v = target_v * (1.0 + 0.5 * sin(1e6 * t));
       // target_p = target_p + fake_target_v * dt;
       // target_v *= 1.0001;
-      // target_odom is published by target_timer_callback continuously
-      target_p_ = target_p_ + target_v_ * dt;
-      target_p = target_p_;
+  // target_odom is published by target_timer_callback continuously
+  // (avoid updating target here, otherwise it will move twice)
+  target_p = target_p_;
       if (trajOptPtr_->check_collilsion(p, a, target_p)) {
         std::cout << "collide!  t: " << t << std::endl;
       }
@@ -285,9 +286,8 @@ class Nodelet : public nodelet::Nodelet {
     nh.getParam("perching_axis_z", perching_axis_.z());
     nh.getParam("perching_theta", perching_theta_);
 
-  // target reset params
-  nh.param("target_reset_radius", target_reset_radius_, 15.0);
-  nh.param("target_reset_center_origin", reset_center_origin_, true);
+  // target motion gating
+  nh.param("target_move_on_trigger", move_target_on_trigger_, true);
 
     // init continuous target state
     target_p_ = perching_p_;

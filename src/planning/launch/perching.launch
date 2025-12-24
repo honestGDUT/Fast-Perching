@@ -30,6 +30,20 @@
       <param name="world_frame" value="world"/>
       <param name="camera_frame" value="camera"/>
 
+      <!-- follow the UAV odom so the FOV moves with the drone -->
+      <param name="follow_odom" value="true"/>
+      <param name="follow_odom_topic" value="/drone0/odom"/>
+      <param name="use_odom_orientation" value="true"/>
+
+      <!-- body->camera extrinsics (camera +X looks to body -Z, i.e., looking down) -->
+      <param name="body_to_cam_px" value="0.0"/>
+      <param name="body_to_cam_py" value="0.0"/>
+      <param name="body_to_cam_pz" value="0.0"/>
+      <param name="body_to_cam_qw" value="0.70710678"/>
+      <param name="body_to_cam_qx" value="0.0"/>
+      <param name="body_to_cam_qy" value="0.70710678"/>
+      <param name="body_to_cam_qz" value="0.0"/>
+
       <!-- moderate image size -->
       <param name="width" value="640"/>
       <param name="height" value="480"/>
@@ -37,15 +51,16 @@
       <param name="fx" value="420"/>
       <param name="fy" value="420"/>
 
-  <!-- projection axis convention: x (default) means camera looks along +X -->
-  <param name="forward_axis" value="x"/>
+      <!-- projection axis convention: x (default) means camera looks along +X -->
+      <param name="forward_axis" value="x"/>
       <!-- camera pose in world (can be tuned) -->
       <param name="cam_px" value="0.0"/>
       <param name="cam_py" value="0.0"/>
       <param name="cam_pz" value="7.0"/>
-      <param name="cam_qw" value="1.0"/>
+      <!-- rotate camera so its +X optical axis points to world -Z (looking down) -->
+      <param name="cam_qw" value="0.70710678"/>
       <param name="cam_qx" value="0.0"/>
-      <param name="cam_qy" value="0.0"/>
+      <param name="cam_qy" value="0.70710678"/>
       <param name="cam_qz" value="0.0"/>
     </node>
 
@@ -108,10 +123,8 @@
       <param name="replan" value="false"/>
       <param name="pause_debug" value="false"/>
 
-  <!-- continuously-published target reset behavior -->
-  <param name="target_reset_radius" value="15.0"/>
-  <!-- true: distance to world origin; false: distance to initial perching_p -->
-  <param name="target_reset_center_origin" value="true"/>
+  <!-- publish target from start, but start moving only after /triger -->
+  <param name="target_move_on_trigger" value="true"/>
 
     </node>
 
