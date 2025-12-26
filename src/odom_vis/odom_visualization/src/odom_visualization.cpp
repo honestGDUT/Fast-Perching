@@ -60,6 +60,12 @@ visualization_msgs::Marker markerEdge_fov;
 visualization_msgs::Marker marker_line, fast_marker_line;
 std::vector<Eigen::Vector3d> fov_node;
 
+// NOTE fov pose offset (applied on top of odom orientation)
+Eigen::Quaterniond fov_offset_q_(1.0, 0.0, 0.0, 0.0);
+
+// NOTE optionally publish TF frames (base/laser/vision/height)
+bool publish_tf_ = true;
+
 void fov_visual_init(std::string msg_frame_id) {
   double x_max_dis = max_dis_ * x_max_dis_gain_;
   double y_max_dis = max_dis_ * y_max_dis_gain_;
@@ -194,6 +200,8 @@ void odom_callback(const nav_msgs::Odometry::ConstPtr& msg) {
   // NOTE fov
   Eigen::Vector3d fov_p(msg->pose.pose.position.x, msg->pose.pose.position.y, msg->pose.pose.position.z);
   Eigen::Quaterniond fov_q(msg->pose.pose.orientation.w, msg->pose.pose.orientation.x, msg->pose.pose.orientation.y, msg->pose.pose.orientation.z);
+  // apply fixed offset so we can visualize different camera directions (front/down) by launching multiple instances
+  fov_q = fov_q * fov_offset_q_;
   pub_fov_visual(fov_p, fov_q);
 
   if (origin && !isOriginSet) {
@@ -482,7 +490,7 @@ void odom_callback(const nav_msgs::Odometry::ConstPtr& msg) {
   heightPub.publish(heightROS);
 
   // TF for raw sensor visualization
-  if (1) {
+  if (publish_tf_) {
     tf::Transform transform;
     transform.setOrigin(tf::Vector3(pose(0), pose(1), pose(2)));
     transform.setRotation(tf::Quaternion(q(1), q(2), q(3), q(0)));
@@ -530,6 +538,20 @@ int main(int argc, char** argv) {
   n.param("covariance_velocity", cov_vel, false);
   n.param("covariance_color", cov_color, false);
 
+  // NOTE fov parameters
+  std::string fov_topic = "fov_visual";
+  n.param("fov_topic", fov_topic, fov_topic);
+  double fov_offset_roll = 0.0, fov_offset_pitch = 0.0, fov_offset_yaw = 0.0;
+  n.param("fov_offset_roll", fov_offset_roll, fov_offset_roll);
+  n.param("fov_offset_pitch", fov_offset_pitch, fov_offset_pitch);
+  n.param("fov_offset_yaw", fov_offset_yaw, fov_offset_yaw);
+  Eigen::AngleAxisd Rx(fov_offset_roll, Eigen::Vector3d::UnitX());
+  Eigen::AngleAxisd Ry(fov_offset_pitch, Eigen::Vector3d::UnitY());
+  Eigen::AngleAxisd Rz(fov_offset_yaw, Eigen::Vector3d::UnitZ());
+  fov_offset_q_ = Eigen::Quaterniond(Rz * Ry * Rx);
+
+  n.param("publish_tf", publish_tf_, publish_tf_);
+
   ros::Subscriber sub_odom = n.subscribe("odom", 100, odom_callback);
   posePub = n.advertise<geometry_msgs::PoseStamped>("pose", 100, true);
   pathPub = n.advertise<nav_msgs::Path>("path", 100, true);
@@ -540,7 +562,7 @@ int main(int argc, char** argv) {
   sensorPub = n.advertise<visualization_msgs::Marker>("sensor", 100, true);
   meshPub = n.advertise<visualization_msgs::Marker>("robot", 100, true);
   heightPub = n.advertise<sensor_msgs::Range>("height", 100, true);
-  fov_pub_ = n.advertise<visualization_msgs::MarkerArray>("fov_visual", 5);
+  fov_pub_ = n.advertise<visualization_msgs::MarkerArray>(fov_topic, 5);
   tf::TransformBroadcaster b;
   broadcaster = &b;
   fov_visual_init("world");
