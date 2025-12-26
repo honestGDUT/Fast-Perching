@@ -12,6 +12,7 @@
   <depend>roscpp</depend>
   <depend>nodelet</depend>
   <depend>traj_opt</depend>
+  <depend>dynamic_reconfigure</depend>
 
   <export>
     <nodelet plugin="${prefix}/nodelet_plugin.xml"/>

@@ -11,6 +11,11 @@ find_package(catkin REQUIRED COMPONENTS
   roscpp
   nodelet
   vis_utils
+  dynamic_reconfigure
+)
+
+generate_dynamic_reconfigure_options(
+  cfg/PlanningTuning.cfg
 )
 
 catkin_package(
@@ -37,4 +42,5 @@ target_link_libraries(${PROJECT_NAME}_nodelet
 
 add_dependencies(${PROJECT_NAME}_nodelet
   ${catkin_EXPORTED_TARGETS}
+  ${PROJECT_NAME}_gencfg
 )

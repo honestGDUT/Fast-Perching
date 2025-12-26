@@ -8,8 +8,11 @@
 
 #include <eigen3/Eigen/Core>
 #include <atomic>
+#include <dynamic_reconfigure/server.h>
 #include <thread>
 #include <vis_utils/vis_utils.hpp>
+
+#include <planning/PlanningTuningConfig.h>
 
 namespace planning {
 
@@ -23,6 +26,11 @@ class Nodelet : public nodelet::Nodelet {
 
   std::shared_ptr<vis_utils::VisUtils> visPtr_;
   std::shared_ptr<traj_opt::TrajOpt> trajOptPtr_;
+
+  // dynamic reconfigure
+  using DynCfg = planning::PlanningTuningConfig;
+  using DynServer = dynamic_reconfigure::Server<DynCfg>;
+  std::shared_ptr<DynServer> dyn_server_;
 
   // NOTE planning or fake target
   bool target_ = false;
@@ -258,6 +266,24 @@ class Nodelet : public nodelet::Nodelet {
 
     visPtr_ = std::make_shared<vis_utils::VisUtils>(nh);
     trajOptPtr_ = std::make_shared<traj_opt::TrajOpt>(nh);
+
+    // dynamic reconfigure (runtime tuning)
+    dyn_server_ = std::make_shared<DynServer>(nh);
+    typename DynServer::CallbackType cb = [this](DynCfg& config, uint32_t /*level*/) {
+      // Update planning-side perching target
+      perching_p_.x() = config.perching_px;
+      perching_p_.z() = config.perching_pz;
+      perching_v_.x() = config.perching_vx;
+
+      // Update TrajOpt perception params
+      if (trajOptPtr_) {
+        trajOptPtr_->setUsePerception(config.use_perception);
+        trajOptPtr_->updatePerceptionParams(config.rhoPerception,
+                                            config.perception_dmin,
+                                            config.perception_dmax);
+      }
+    };
+    dyn_server_->setCallback(cb);
 
     plan_timer_ = nh.createTimer(ros::Duration(1.0 / plan_hz_), &Nodelet::debug_timer_callback, this);
 
