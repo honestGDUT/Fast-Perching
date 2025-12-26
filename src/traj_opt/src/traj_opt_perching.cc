@@ -2,7 +2,51 @@
 
 #include <traj_opt/lbfgs_raw.hpp>
 
+#include <algorithm>
+#include <cmath>
+#include <sstream>
+#include <visualization_msgs/Marker.h>
+
 namespace traj_opt {
+
+// ---------------- debug helpers (pinpoint ret:-1004) ----------------
+static inline bool finite3(const Eigen::Vector3d& v) {
+  return std::isfinite(v.x()) && std::isfinite(v.y()) && std::isfinite(v.z());
+}
+
+static inline bool finite2(const Eigen::Vector2d& v) {
+  return std::isfinite(v.x()) && std::isfinite(v.y());
+}
+
+static inline void dbgPrintOncePerSecPerception(const std::string& tag,
+                                                const Eigen::Vector3d& pos,
+                                                const Eigen::Vector3d& acc,
+                                                const Eigen::Vector3d& car_p,
+                                                const double d2,
+                                                const double gate,
+                                                const double Fp,
+                                                const Eigen::Vector3d& Qc,
+                                                const double u_c,
+                                                const double v_c,
+                                                const double thrust_norm) {
+  static ros::Time last(0);
+  const ros::Time now = ros::Time::now();
+  if ((now - last).toSec() < 1.0) {
+    return;
+  }
+  last = now;
+  ROS_WARN_STREAM("[perception-debug] " << tag
+                                  << " pos=" << pos.transpose()
+                                  << " car_p=" << car_p.transpose()
+                                  << " acc=" << acc.transpose()
+                                  << " d2=" << d2
+                                  << " gate=" << gate
+                                  << " Fp=" << Fp
+                                  << " Qc=" << Qc.transpose()
+                                  << " u_c=" << u_c
+                                  << " v_c=" << v_c
+                                  << " thrust_norm=" << thrust_norm);
+}
 
 static Eigen::Vector3d car_p_, car_v_;
 static Eigen::Vector3d tail_q_v_;
@@ -102,6 +146,48 @@ static double forward_thrust(const double& f) {
   return thrust_half_ * sin(f) + thrust_middle_;
   // return f;
 }
+
+static void finiteDiffCheckPerception(TrajOpt& obj,
+                                      const Eigen::Vector3d& pos,
+                                      const Eigen::Vector3d& acc,
+                                      const Eigen::Vector3d& car_p) {
+  double rhoPerception = 0.0;
+  {
+    std::lock_guard<std::mutex> lk(obj.tuning_mtx_);
+    rhoPerception = obj.rhoPerception_;
+  }
+  if (!obj.use_perception_ || rhoPerception <= 0.0) {
+    return;
+  }
+  // Only run occasionally to keep runtime low
+  static int cnt = 0;
+  if ((cnt++ % 200) != 0) {
+    return;
+  }
+
+  Eigen::Vector3d gp, ga, gc;
+  double c0;
+  obj.grad_cost_perception(pos, acc, car_p, gp, ga, gc, c0);
+
+  const double eps = 1e-4;
+  Eigen::Vector3d fd_gp;
+  for (int k = 0; k < 3; ++k) {
+    Eigen::Vector3d p1 = pos;
+    Eigen::Vector3d p2 = pos;
+    p1(k) += eps;
+    p2(k) -= eps;
+    Eigen::Vector3d tmp1, tmp2, tmp3;
+    double c1 = 0.0, c2 = 0.0;
+    obj.grad_cost_perception(p1, acc, car_p, tmp1, tmp2, tmp3, c1);
+    obj.grad_cost_perception(p2, acc, car_p, tmp1, tmp2, tmp3, c2);
+    fd_gp(k) = (c1 - c2) / (2.0 * eps);
+  }
+
+  if ((fd_gp - gp).norm() > 1e-2 * (1.0 + fd_gp.norm())) {
+    std::cout << "[perception fd-check] mismatch: fd=" << fd_gp.transpose()
+              << " anal=" << gp.transpose() << std::endl;
+  }
+}
 static void addLayerThrust(const double& f,
                            const double& grad_thrust,
                            double& grad_f) {
@@ -157,6 +243,16 @@ static inline double objectiveFunc(void* ptrObj,
   obj.addTimeIntPenalty(cost);
   toc = std::chrono::steady_clock::now();
   tictoc_integral_ += (toc - tic).count();
+
+  // If rhoPerception is tuned to <=0 at runtime, disable perception visualization.
+  {
+    double rhoPerception = 0.0;
+    std::lock_guard<std::mutex> lk(obj.tuning_mtx_);
+    rhoPerception = obj.rhoPerception_;
+    if (!obj.use_perception_ || rhoPerception <= 0.0) {
+      obj.vis_perception_ = false;
+    }
+  }
 
   tic = std::chrono::steady_clock::now();
   obj.mincoOpt_.calGrads_PT();
@@ -492,41 +588,96 @@ void TrajOpt::addTimeIntPenalty(double& cost) {
       grad_tmp3.setZero();
       cost_inner = 0.0;
 
+      // Debug: pinpoint which penalty yields non-finite cost (leads to ret:-1004).
+      auto dbgCostCheck = [&](const char* stage, const double cval) {
+        if (std::isfinite(cval)) {
+          return;
+        }
+        static ros::Time last(0);
+        const ros::Time now = ros::Time::now();
+        if ((now - last).toSec() < 1.0) {
+          return;
+        }
+        last = now;
+        ROS_ERROR_STREAM("[cost-debug] nonfinite at " << stage
+                                             << " (piece i=" << i << ", sample j=" << j
+                                             << ", alpha=" << alpha << ")"
+                                             << " pos=" << pos.transpose()
+                                             << " vel=" << vel.transpose()
+                                             << " acc=" << acc.transpose()
+                                             << " jer=" << jer.transpose()
+                                             << " val=" << cval);
+      };
+
       if (grad_cost_floor(pos, grad_tmp, cost_tmp)) {
         grad_p += grad_tmp;
         cost_inner += cost_tmp;
+        dbgCostCheck("floor.cost_tmp", cost_tmp);
       }
 
       if (grad_cost_v(vel, grad_tmp, cost_tmp)) {
         grad_v += grad_tmp;
         cost_inner += cost_tmp;
+        dbgCostCheck("vel.cost_tmp", cost_tmp);
       }
 
       if (grad_cost_thrust(acc, grad_tmp, cost_tmp)) {
         grad_a += grad_tmp;
         cost_inner += cost_tmp;
+        dbgCostCheck("thrust.cost_tmp", cost_tmp);
       }
 
       if (grad_cost_omega(acc, jer, grad_tmp, grad_tmp2, cost_tmp)) {
         grad_a += grad_tmp;
         grad_j += grad_tmp2;
         cost_inner += cost_tmp;
+        dbgCostCheck("omega.cost_tmp", cost_tmp);
       }
 
       if (grad_cost_omega_yaw(acc, jer, grad_tmp, grad_tmp2, cost_tmp)) {
         grad_a += grad_tmp;
         grad_j += grad_tmp2;
         cost_inner += cost_tmp;
+        dbgCostCheck("omega_yaw.cost_tmp", cost_tmp);
       }
 
       double dur2now = (i + alpha) * mincoOpt_.t(1);
       Eigen::Vector3d car_p = car_p_ + car_v_ * dur2now;
+
+      if (use_perception_) {
+        if (pause_debug_) {
+          finiteDiffCheckPerception(*this, pos, acc, car_p);
+        }
+        if (grad_cost_perception(pos, acc, car_p,
+                                 grad_tmp, grad_tmp2, grad_tmp3,
+                                 cost_tmp)) {
+          grad_p += grad_tmp;
+          grad_a += grad_tmp2;
+          cost_inner += cost_tmp;
+          dbgCostCheck("perception.cost_tmp", cost_tmp);
+        }
+
+        // low-frequency visualization hook (works even when cost returns false)
+        if (vis_perception_ && (iter_times_ % std::max(1, vis_perception_every_n_) == 0) && j == innerLoop / 2) {
+          Eigen::Vector2d uv_norm, uv_px;
+          double x_cam = 0.0;
+          bool ok = projectTargetToUvNorm(pos, acc, car_p, uv_norm, uv_px, x_cam);
+          bool in_fov_guess = false;
+          if (ok && x_cam > 0.0) {
+            // consistent with earlier fov visualization bounds
+            in_fov_guess = (std::abs(uv_norm.x()) <= 0.82) && (std::abs(uv_norm.y()) <= 0.64);
+          }
+          publishPerceptionViz(pos, acc, car_p, in_fov_guess);
+        }
+      }
+
       if (grad_cost_perching_collision(pos, acc, car_p,
                                        grad_tmp, grad_tmp2, grad_tmp3,
                                        cost_tmp)) {
         grad_p += grad_tmp;
         grad_a += grad_tmp2;
         cost_inner += cost_tmp;
+        dbgCostCheck("perching_collision.cost_tmp", cost_tmp);
       }
       double grad_car_t = grad_tmp3.dot(car_v_);
 
@@ -544,6 +695,9 @@ void TrajOpt::addTimeIntPenalty(double& cost) {
       mincoOpt_.gdT += omg * (cost_inner / K_ + alpha * step * gradViola_t);
       mincoOpt_.gdT += i * omg * step * grad_car_t;
       cost += omg * step * cost_inner;
+
+      dbgCostCheck("cost_inner", cost_inner);
+      dbgCostCheck("cost_total", cost);
     }
     s1 += step;
   }
@@ -572,7 +726,362 @@ TrajOpt::TrajOpt(ros::NodeHandle& nh) {
   nh.getParam("rhoOmega", rhoOmega_);
   nh.getParam("rhoPerchingCollision", rhoPerchingCollision_);
   nh.getParam("pause_debug", pause_debug_);
+
+  // perception params (optional)
+  nh.param("use_perception", use_perception_, false);
+  nh.param("rhoPerception", rhoPerception_, 0.0);
+  nh.param("perception_dmin", perception_dmin_, 0.0);
+  nh.param("perception_dmax", perception_dmax_, 0.0);
+  nh.param("cam_fx", cam_fx_, 390.2439024390244);
+  nh.param("cam_fy", cam_fy_, 375.0);
+  nh.param("cam_cx", cam_cx_, 320.0);
+  nh.param("cam_cy", cam_cy_, 240.0);
+
+  double rpy_roll = 0.0, rpy_pitch = 1.57079632679, rpy_yaw = 0.0;
+  nh.param("R_bc_roll", rpy_roll, rpy_roll);
+  nh.param("R_bc_pitch", rpy_pitch, rpy_pitch);
+  nh.param("R_bc_yaw", rpy_yaw, rpy_yaw);
+  Eigen::AngleAxisd Rx(rpy_roll, Eigen::Vector3d::UnitX());
+  Eigen::AngleAxisd Ry(rpy_pitch, Eigen::Vector3d::UnitY());
+  Eigen::AngleAxisd Rz(rpy_yaw, Eigen::Vector3d::UnitZ());
+  q_bc_ = (Rz * Ry * Rx);
+
+  nh.param("t_bc_x", t_bc_.x(), 0.0);
+  nh.param("t_bc_y", t_bc_.y(), 0.0);
+  nh.param("t_bc_z", t_bc_.z(), 0.0);
+
+  // perception visualization (optional)
+  nh.param("vis_perception", vis_perception_, false);
+  nh.param("vis_perception_every_n", vis_perception_every_n_, 10);
+  nh.param<std::string>("vis_perception_prefix", vis_perception_prefix_, std::string("perception"));
+  last_vis_perception_stamp_ = ros::Time(0);
+
   visPtr_ = std::make_shared<vis_utils::VisUtils>(nh);
+}
+
+bool TrajOpt::projectTargetToUvNorm(const Eigen::Vector3d& pos,
+                                   const Eigen::Vector3d& acc,
+                                   const Eigen::Vector3d& car_p,
+                                   Eigen::Vector2d& uv_norm,
+                                   Eigen::Vector2d& uv_px,
+                                   double& x_cam) const {
+  Eigen::Vector3d thrust_f = acc - g_;
+  if (thrust_f.squaredNorm() < 1e-8) {
+    return false;
+  }
+  const Eigen::Vector3d zb = thrust_f.normalized();
+
+  Eigen::Vector3d xb = Eigen::Vector3d::UnitX();
+  Eigen::Vector3d yb = zb.cross(xb);
+  if (yb.squaredNorm() < 1e-8) {
+    xb = Eigen::Vector3d::UnitY();
+    yb = zb.cross(xb);
+  }
+  yb.normalize();
+  xb = yb.cross(zb);
+  xb.normalize();
+  Eigen::Matrix3d R_wb;
+  R_wb.col(0) = xb;
+  R_wb.col(1) = yb;
+  R_wb.col(2) = zb;
+
+  const Eigen::Vector3d Q_b = R_wb.transpose() * (car_p - pos);
+  const Eigen::Vector3d Q_c = q_bc_.inverse() * (Q_b - t_bc_);
+
+  x_cam = Q_c.x();
+  double x = x_cam;
+  if (x <= 1e-6) {
+    x = 1e-6;
+  }
+  const double y = Q_c.y();
+  const double z = Q_c.z();
+
+  uv_norm.x() = y / x;
+  uv_norm.y() = z / x;
+  uv_px.x() = cam_fx_ * uv_norm.x() + cam_cx_;
+  uv_px.y() = cam_fy_ * uv_norm.y() + cam_cy_;
+  return true;
+}
+
+void TrajOpt::publishPerceptionViz(const Eigen::Vector3d& pos,
+                                  const Eigen::Vector3d& acc,
+                                  const Eigen::Vector3d& car_p,
+                                  const bool in_fov_guess) {
+  if (!vis_perception_ || !visPtr_) {
+    return;
+  }
+
+  const ros::Time now = ros::Time::now();
+  // time throttle to avoid RViz overload
+  if ((now - last_vis_perception_stamp_).toSec() < 0.02) {
+    return;
+  }
+  last_vis_perception_stamp_ = now;
+
+  Eigen::Vector2d uv_norm, uv_px;
+  double x_cam = 0.0;
+  if (!projectTargetToUvNorm(pos, acc, car_p, uv_norm, uv_px, x_cam)) {
+    return;
+  }
+
+  geometry_msgs::PointStamped uv_norm_msg;
+  uv_norm_msg.header.stamp = now;
+  uv_norm_msg.header.frame_id = "camera";
+  uv_norm_msg.point.x = uv_norm.x();
+  uv_norm_msg.point.y = uv_norm.y();
+  uv_norm_msg.point.z = x_cam;
+  visPtr_->pub_msg(uv_norm_msg, vis_perception_prefix_ + "/uv_norm");
+
+  geometry_msgs::PointStamped uv_px_msg;
+  uv_px_msg.header.stamp = now;
+  uv_px_msg.header.frame_id = "camera";
+  uv_px_msg.point.x = uv_px.x();
+  uv_px_msg.point.y = uv_px.y();
+  uv_px_msg.point.z = x_cam;
+  visPtr_->pub_msg(uv_px_msg, vis_perception_prefix_ + "/uv_px");
+
+  std_msgs::Bool in_fov_msg;
+  in_fov_msg.data = in_fov_guess;
+  visPtr_->pub_msg(in_fov_msg, vis_perception_prefix_ + "/in_fov");
+
+  std::vector<std::pair<Eigen::Vector3d, Eigen::Vector3d>> segs;
+  segs.emplace_back(pos, car_p);
+  visPtr_->visualize_pairline(segs, vis_perception_prefix_ + "/ray");
+
+  visPtr_->visualize_a_ball(pos, 0.05, vis_perception_prefix_ + "/drone", vis_utils::blue, 0.8);
+  visPtr_->visualize_a_ball(car_p, 0.06, vis_perception_prefix_ + "/target", in_fov_guess ? vis_utils::green : vis_utils::red, 0.9);
+
+  visualization_msgs::Marker txt;
+  txt.header.frame_id = "world";
+  txt.header.stamp = now;
+  txt.ns = vis_perception_prefix_ + "/text";
+  txt.id = 0;
+  txt.type = visualization_msgs::Marker::TEXT_VIEW_FACING;
+  txt.action = visualization_msgs::Marker::ADD;
+  txt.pose.position.x = pos.x();
+  txt.pose.position.y = pos.y();
+  txt.pose.position.z = pos.z() + 0.3;
+  txt.pose.orientation.w = 1.0;
+  txt.scale.z = 0.18;
+  txt.color.a = 1.0;
+  txt.color.r = 1.0;
+  txt.color.g = 1.0;
+  txt.color.b = 1.0;
+  std::ostringstream ss;
+  ss.setf(std::ios::fixed);
+  ss.precision(2);
+  ss << "uv_norm=[" << uv_norm.x() << "," << uv_norm.y() << "]";
+  ss << (x_cam <= 0.0 ? " (behind)" : "");
+  txt.text = ss.str();
+  visPtr_->pub_msg(txt, vis_perception_prefix_ + "/text_marker");
+}
+
+// Paper (30)-(33): image-space perception cost with distance gating.
+// - world frame w, body frame b, camera frame c
+// - p: drone position in world (here pos), q: drone attitude (here inferred from acc -> zb)
+// - o: target position in world (here car_p)
+// We implement a soft penalty to keep the target close to image center.
+bool TrajOpt::grad_cost_perception(const Eigen::Vector3d& pos,
+                                  const Eigen::Vector3d& acc,
+                                  const Eigen::Vector3d& car_p,
+                                  Eigen::Vector3d& gradp,
+                                  Eigen::Vector3d& grada,
+                                  Eigen::Vector3d& grad_car_p,
+                                  double& cost) {
+  gradp.setZero();
+  grada.setZero();
+  grad_car_p.setZero();
+  cost = 0.0;
+
+  // Snapshot runtime-tuned parameters (may be updated by dynamic_reconfigure).
+  double rhoPerception = 0.0;
+  double perception_dmin = 0.0;
+  double perception_dmax = 0.0;
+  {
+    std::lock_guard<std::mutex> lk(tuning_mtx_);
+    rhoPerception = rhoPerception_;
+    perception_dmin = perception_dmin_;
+    perception_dmax = perception_dmax_;
+  }
+
+  if (rhoPerception <= 0.0) {
+    return false;
+  }
+
+  // Distance gating variable (paper uses squared distances)
+  const Eigen::Vector3d dp = (pos - car_p);
+  const double d2 = dp.squaredNorm();
+  const double dmin2 = perception_dmin * perception_dmin;
+
+  // Use smoothed01 as a C1 gate in [dmin, dmax].
+  // IMPORTANT: if dmax<=0, we treat it as "no upper bound" to avoid Inf in Fdmax.
+  double gmin = 0.0, gmax = 0.0;
+  const double Fdmin = d2 - dmin2;
+  const double Le_min = smoothed01(Fdmin, gmin);  // ~0 when d<dmin, ~1 after
+
+  double Le_max = 1.0;
+  if (perception_dmax > 0.0) {
+    const double dmax2 = perception_dmax * perception_dmax;
+    // ROS_INFO("d2=%.3f, dmax2=%.3f", d2, dmax2);
+    if (d2 > dmax2 + 10.0) {
+      // Fast reject when very far away (avoid tiny gradients wasting compute)
+      return false;
+    }
+    const double Fdmax = dmax2 - d2;
+    Le_max = smoothed01(Fdmax, gmax);  // ~0 when d>dmax, ~1 before
+  } else {
+    gmax = 0.0;
+    Le_max = 1.0;
+  }
+
+  const double gate = Le_min * Le_max;
+  if (gate == 0.0) {
+    return false;
+  }
+
+  if (!std::isfinite(d2) || !std::isfinite(gate) || !finite3(pos) || !finite3(car_p) || !finite3(acc)) {
+    Eigen::Vector3d Qc_nan(0, 0, 0);
+    const double thrust_n = (acc - g_).norm();
+    dbgPrintOncePerSecPerception("nonfinite-input-or-gate", pos, acc, car_p, d2, gate, 0.0, Qc_nan, 0.0, 0.0, thrust_n);
+    return false;
+  }
+
+  // Approximate body attitude from acceleration (same as other constraints)
+  // zb (body z in world) aligns with thrust
+  Eigen::Vector3d thrust_f = acc - g_;
+  if (thrust_f.squaredNorm() < 1e-8) {
+    return false;
+  }
+  if (!std::isfinite(thrust_f.squaredNorm())) {
+    Eigen::Vector3d Qc_nan(0, 0, 0);
+    dbgPrintOncePerSecPerception("nonfinite-thrust", pos, acc, car_p, d2, gate, 0.0, Qc_nan, 0.0, 0.0, thrust_f.norm());
+    return false;
+  }
+  const Eigen::Vector3d zb = thrust_f.normalized();
+
+  // Construct a body frame rotation R_wb from zb with a fixed yaw=0 (matching existing convention)
+  // NOTE: This matches the repo's simplified attitude model and lets us compute an attitude gradient
+  //       w.r.t. the thrust direction (and then backprop to acceleration via f_DN).
+  Eigen::Vector3d xb = Eigen::Vector3d::UnitX();
+  Eigen::Vector3d yb = zb.cross(xb);
+  if (yb.squaredNorm() < 1e-8) {
+    xb = Eigen::Vector3d::UnitY();
+    yb = zb.cross(xb);
+  }
+  yb.normalize();
+  xb = yb.cross(zb);
+  xb.normalize();
+  Eigen::Matrix3d R_wb;
+  R_wb.col(0) = xb;
+  R_wb.col(1) = yb;
+  R_wb.col(2) = zb;
+
+  // (30a) ^b Q = R(^b q_w) ( ^w o - p )
+  const Eigen::Vector3d p_w = pos;
+  const Eigen::Vector3d o_w = car_p;
+  const Eigen::Vector3d Q_b = R_wb.transpose() * (o_w - p_w);
+
+  // (30b) ^c Q = R(^c q_b) ( ^b Q - ^b t_c )
+  const Eigen::Vector3d Q_c = q_bc_.inverse() * (Q_b - t_bc_);
+  double x = Q_c.x();
+  const double y = Q_c.y();
+  const double z = Q_c.z();
+  // If the target is behind the camera, we still want a gradient to push it into the front half-space.
+  // So we clamp x to a small positive value to avoid projection singularity.
+  const bool behind_cam = (x <= 1e-3);
+  if (behind_cam) {
+    x = 1e-3;
+  }
+
+  // (31) image center as origin: [u_c, v_c]^T = [fx * y/x, fy * z/x]
+  const double u_c = cam_fx_ * (y / x);
+  const double v_c = cam_fy_ * (z / x);
+  const double Fp = u_c * u_c + v_c * v_c;
+
+  if (!finite3(Q_c) || !std::isfinite(x) || !std::isfinite(u_c) || !std::isfinite(v_c) || !std::isfinite(Fp)) {
+    dbgPrintOncePerSecPerception("nonfinite-projection", pos, acc, car_p, d2, gate, Fp, Q_c, u_c, v_c, thrust_f.norm());
+    return false;
+  }
+
+  // Jp = gate * Fp (paper has extra integer variable; we implement continuous soft cost)
+  cost = rhoPerception * gate * Fp;
+  // ROS_INFO("perception cost: gate=%.6f, Fp=%.6f, total=%.6f", gate, Fp, cost);
+  if (!std::isfinite(cost)) {
+    dbgPrintOncePerSecPerception("nonfinite-cost", pos, acc, car_p, d2, gate, Fp, Q_c, u_c, v_c, thrust_f.norm());
+    return false;
+  }
+
+  // Gradients
+  // dFp/du = 2*u, dFp/dv = 2*v
+  const double dFp_du = 2.0 * u_c;
+  const double dFp_dv = 2.0 * v_c;
+
+  // du/d(x,y,z)
+  // u = fx * (y/x)
+  // v = fy * (z/x)
+  Eigen::Vector3d dFp_dQc;
+  dFp_dQc.x() = dFp_du * cam_fx_ * (-y / (x * x)) + dFp_dv * cam_fy_ * (-z / (x * x));
+  dFp_dQc.y() = dFp_du * cam_fx_ * (1.0 / x);
+  dFp_dQc.z() = dFp_dv * cam_fy_ * (1.0 / x);
+
+  // dg/d(d2): gate = Le_min * Le_max
+  // dLe_min/d(d2) = gmin * dFdmin/d(d2) = gmin * 1
+  // dLe_max/d(d2) = gmax * dFdmax/d(d2) = gmax * (-1)
+  const double dgate_dd2 = (gmin * Le_max) + (Le_min * gmax * (-1.0));
+
+  // d(d2)/d(pos) = 2*(pos - car_p), d(d2)/d(car_p) = -2*(pos - car_p)
+  const Eigen::Vector3d dd2_dpos = 2.0 * (pos - car_p);
+  const Eigen::Vector3d dd2_dcar = -dd2_dpos;
+
+  // Chain: J = rho * ( gate * Fp )
+  // dJ = rho * ( gate*dFp + Fp*dgate )
+  // For now we propagate only through point position and target position (ignore attitude derivative part here).
+  // dFp w.r.t world: Qc <- Qb <- (o_w - p_w)
+  // dQc/dQb = R_cb = q_bc^{-1}
+  const Eigen::Matrix3d R_cb = q_bc_.inverse().toRotationMatrix();
+
+  // dFp/dQb = (dQc/dQb)^T * dFp/dQc
+  const Eigen::Vector3d dFp_dQb = R_cb.transpose() * dFp_dQc;
+  // dFp/dp_w = -R_bw^T * dFp_dQb, dFp/do_w = R_bw^T * dFp_dQb
+  const Eigen::Vector3d dFp_dpw = -R_wb * dFp_dQb;
+  const Eigen::Vector3d dFp_dow = R_wb * dFp_dQb;
+
+  const double rho = rhoPerception;
+  gradp = rho * (gate * dFp_dpw + Fp * dgate_dd2 * dd2_dpos);
+  grad_car_p = rho * (gate * dFp_dow + Fp * dgate_dd2 * dd2_dcar);
+
+  // Attitude gradient (paper (35) in spirit): propagate through R_wb (built from zb)
+  // We compute dFp/dzb, then backprop to acceleration via zb = normalize(thrust_f).
+  // 1) dFp/dQb = dFp_dQb (computed above)
+  // 2) Qb = R_wb^T * (o_w - p_w)
+  //    => dQb = (dR_wb^T) * s, where s = (o_w - p_w)
+  // For our simplified yaw-fixed construction, we approximate only the dependence through zb
+  // by treating xb,yb as locally constant.
+  // Then R_wb^T * s has components: [ xb·s, yb·s, zb·s ]. Only the third depends on zb.
+  const Eigen::Vector3d s_w = (o_w - p_w);
+  // dQb/dzb ≈ [0, 0, s_w]^T
+  // so dFp/dzb ≈ dFp/dQb_z * s_w
+  const double dFp_dQb_z = dFp_dQb.z();
+  Eigen::Vector3d dFp_dzb = dFp_dQb_z * s_w;
+
+  // Also gate depends on distance only, so no attitude term from gate in this simplified model.
+  Eigen::Vector3d dJ_dzb = rho * gate * dFp_dzb;
+
+  // Backprop: zb = normalize(thrust_f), thrust_f = acc - g
+  // dJ/dacc = (d zb / d thrust_f)^T * dJ/dzb
+  grada = f_DN(thrust_f).transpose() * dJ_dzb;
+
+  if (!gradp.allFinite() || !grada.allFinite() || !grad_car_p.allFinite()) {
+    // Prevent LBFGSERR_INVALID_FUNCVAL
+    dbgPrintOncePerSecPerception("nonfinite-grad", pos, acc, car_p, d2, gate, Fp, Q_c, u_c, v_c, thrust_f.norm());
+    gradp.setZero();
+    grada.setZero();
+    grad_car_p.setZero();
+    cost = 0.0;
+    return false;
+  }
+
+  return true;
 }
 
 bool TrajOpt::grad_cost_v(const Eigen::Vector3d& v,
