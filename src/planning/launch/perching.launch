@@ -9,6 +9,22 @@
       <remap from="~odom" to="odom" />
       <param name="robot_scale" value="1.0"/>
     </node>
+
+    <!-- Down-view FOV visualization (a second instance with a fixed rotation offset) -->
+    <node pkg="odom_visualization" name="odom_visualization_down" type="odom_visualization" output="screen">
+      <remap from="~odom" to="odom" />
+      <param name="robot_scale" value="1.0"/>
+      <!-- Rotate the FOV from forward-looking to downward-looking.
+           Conventions: body/fov frame x forward, y left, z up.
+           NOTE: if it looks reversed, flip the sign of pitch or add yaw=pi. -->
+      <param name="fov_offset_roll" value="0.0"/>
+      <param name="fov_offset_pitch" value="1.57079632679"/>
+      <param name="fov_offset_yaw" value="0.0"/>
+      <!-- Publish on a different topic so RViz can show both -->
+      <param name="fov_topic" value="down_fov_visual"/>
+      <!-- Prevent TF_REPEATED_DATA: only one instance should publish TF frames -->
+      <param name="publish_tf" value="false"/>
+    </node>
     <node pkg="odom_visualization" name="odom_visualization_plate" type="odom_visualization_plate" output="screen">
       <remap from="~odom" to="planning/target_odom" />
       <param name="height" value="1.2"/>
@@ -54,11 +70,44 @@
       <param name="rhoOmega" value="100000.0"/>
       <param name="rhoPerchingCollision" value="1000000.0"/>
 
-      <param name="perching_px" value="0.0"/>
+      <!-- ===== Perception (image-space) cost & visualization =====
+           If enabled, traj_opt will publish the target projection and a ray marker.
+           Topics (under this node namespace):
+             <vis_perception_prefix>/uv_norm     (geometry_msgs/PointStamped): (x=uv_norm.x, y=uv_norm.y, z=x_cam)
+             <vis_perception_prefix>/uv_px       (geometry_msgs/PointStamped): (x=u_px, y=v_px, z=x_cam)
+             <vis_perception_prefix>/in_fov      (std_msgs/Bool)
+             <vis_perception_prefix>/ray         (visualization_msgs/Marker)
+             <vis_perception_prefix>/drone       (visualization_msgs/Marker)
+             <vis_perception_prefix>/target      (visualization_msgs/Marker)
+             <vis_perception_prefix>/text_marker (visualization_msgs/Marker)
+      -->
+      <param name="use_perception" value="true"/>
+      <param name="rhoPerception" value="0.012"/>
+      <!-- distance gating window [dmin, dmax] in meters -->
+      <param name="perception_dmin" value="0.1"/>
+      <param name="perception_dmax" value="8.0"/>
+      <!-- camera intrinsics (defaults aligned with odom_visualization uv_norm bounds) -->
+      <param name="cam_fx" value="390.2439024390244"/>
+      <param name="cam_fy" value="375.0"/>
+      <param name="cam_cx" value="320.0"/>
+      <param name="cam_cy" value="240.0"/>
+      <!-- body->camera extrinsics (RPY rad + translation in body frame) -->
+      <param name="R_bc_roll" value="0.0"/>
+      <param name="R_bc_pitch" value="1.57079632679"/>
+      <param name="R_bc_yaw" value="0.0"/>
+      <param name="t_bc_x" value="0.0"/>
+      <param name="t_bc_y" value="0.0"/>
+      <param name="t_bc_z" value="0.0"/>
+      <!-- visualization switch -->
+      <param name="vis_perception" value="true"/>
+      <param name="vis_perception_every_n" value="10"/>
+      <param name="vis_perception_prefix" value="perception"/>
+
+      <param name="perching_px" value="3.0"/>
       <param name="perching_py" value="0.0"/>
       <!-- <param name="perching_pz" value="1.0"/> -->
       <!-- <param name="perching_pz" value="1.5"/> -->
-      <param name="perching_pz" value="5.0"/>
+      <param name="perching_pz" value="6.0"/>
       <param name="perching_vx" value="2.0"/>
       <param name="perching_vy" value="0.0"/>
       <param name="perching_vz" value="0.0"/>
@@ -70,6 +119,7 @@
       <!-- <param name="perching_theta" value="0.5"/> -->
       <!-- <param name="perching_theta" value="0.5"/> -->
       <param name="perching_theta" value="0"/>
+      <!-- <param name="perching_theta" value="-0.5"/> -->
       <!-- <param name="perching_theta" value="-3"/> -->
 
       <param name="replan" value="false"/>
