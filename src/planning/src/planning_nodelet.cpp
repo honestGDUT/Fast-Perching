@@ -275,12 +275,27 @@ class Nodelet : public nodelet::Nodelet {
       perching_p_.z() = config.perching_pz;
       perching_v_.x() = config.perching_vx;
 
-      // Update TrajOpt perception params
+      // Update TrajOpt params (thread-safe setters)
       if (trajOptPtr_) {
+        trajOptPtr_->updateRhoSnap(config.rhoSnap);
+        trajOptPtr_->updateWeights(config.rhoT,
+                                   config.rhoP,
+                                   config.rhoV,
+                                   config.rhoA,
+                                   config.rhoVt,
+                                   config.rhoThrust,
+                                   config.rhoOmega,
+                                   config.rhoPerchingCollision);
         trajOptPtr_->setUsePerception(config.use_perception);
         trajOptPtr_->updatePerceptionParams(config.rhoPerception,
                                             config.perception_dmin,
                                             config.perception_dmax);
+        trajOptPtr_->updatePerceptionDepthParams(config.perception_x_min_enable,
+                                                 config.perception_front_weight);
+        trajOptPtr_->updatePerceptionDepthBand(config.perception_depth_band);
+        trajOptPtr_->updatePerceptionCenteringPolicy(config.perception_no_descend_uv_thr,
+                                                     config.perception_no_descend_w);
+        trajOptPtr_->updatePerceptionRobustDelta(config.perception_robust_delta);
       }
     };
     dyn_server_->setCallback(cb);

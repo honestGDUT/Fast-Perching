@@ -82,7 +82,7 @@
              <vis_perception_prefix>/text_marker (visualization_msgs/Marker)
       -->
       <param name="use_perception" value="true"/>
-      <param name="rhoPerception" value="0.012"/>
+      <param name="rhoPerception" value="5500"/>
       <!-- distance gating window [dmin, dmax] in meters -->
       <param name="perception_dmin" value="0.1"/>
       <param name="perception_dmax" value="8.0"/>
@@ -103,11 +103,11 @@
       <param name="vis_perception_every_n" value="10"/>
       <param name="vis_perception_prefix" value="perception"/>
 
-      <param name="perching_px" value="3.0"/>
+      <param name="perching_px" value="4.0"/>
       <param name="perching_py" value="0.0"/>
       <!-- <param name="perching_pz" value="1.0"/> -->
       <!-- <param name="perching_pz" value="1.5"/> -->
-      <param name="perching_pz" value="6.0"/>
+      <param name="perching_pz" value="4.5"/>
       <param name="perching_vx" value="2.0"/>
       <param name="perching_vy" value="0.0"/>
       <param name="perching_vz" value="0.0"/>
