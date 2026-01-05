@@ -5,6 +5,7 @@
 #include <ros/ros.h>
 #include <std_msgs/Empty.h>
 #include <traj_opt/traj_opt.h>
+#include <planning/target_estimator.h>
 
 #include <eigen3/Eigen/Core>
 #include <atomic>
@@ -54,6 +55,27 @@ class Nodelet : public nodelet::Nodelet {
   int plan_hz_ = 10;
 
   std::atomic_bool triger_received_ = ATOMIC_VAR_INIT(false);
+
+  enum State {
+    IDLE,
+    TRACKING,
+    PERCHING
+  };
+  State state_ = IDLE;
+
+  double switch_dist_ = 2.0;  // Distance threshold for switching to perching
+
+  TargetEstimator estimator_;
+  Eigen::Vector3d drone_pos_{0, 0, 0}, drone_vel_{0, 0, 0};
+
+  void odom_callback(const nav_msgs::OdometryConstPtr& msg) {
+    drone_pos_ << msg->pose.pose.position.x, msg->pose.pose.position.y, msg->pose.pose.position.z;
+    drone_vel_ << msg->twist.twist.linear.x, msg->twist.twist.linear.y, msg->twist.twist.linear.z;
+  }
+
+  void platform_callback(const nav_msgs::OdometryConstPtr& msg) {
+    estimator_.update(msg);
+  }
 
   void triger_callback(const geometry_msgs::PoseStampedConstPtr& msgPtr) {
     goal_ << msgPtr->pose.position.x, msgPtr->pose.position.y, 1.0;
@@ -272,30 +294,24 @@ class Nodelet : public nodelet::Nodelet {
     typename DynServer::CallbackType cb = [this](DynCfg& config, uint32_t /*level*/) {
       // Update planning-side perching target
       perching_p_.x() = config.perching_px;
+      perching_p_.y() = config.perching_py;
       perching_p_.z() = config.perching_pz;
       perching_v_.x() = config.perching_vx;
+      perching_v_.y() = config.perching_vy;
+      perching_v_.z() = config.perching_vz;
+      perching_theta_ = config.perching_theta;
+      perching_axis_.x() = config.perching_axis_x;
+      perching_axis_.y() = config.perching_axis_y;
+      perching_axis_.z() = config.perching_axis_z;
 
-      // Update TrajOpt params (thread-safe setters)
+      // Update TrajOpt perception params
       if (trajOptPtr_) {
-        trajOptPtr_->updateRhoSnap(config.rhoSnap);
-        trajOptPtr_->updateWeights(config.rhoT,
-                                   config.rhoP,
-                                   config.rhoV,
-                                   config.rhoA,
-                                   config.rhoVt,
-                                   config.rhoThrust,
-                                   config.rhoOmega,
-                                   config.rhoPerchingCollision);
         trajOptPtr_->setUsePerception(config.use_perception);
         trajOptPtr_->updatePerceptionParams(config.rhoPerception,
                                             config.perception_dmin,
-                                            config.perception_dmax);
-        trajOptPtr_->updatePerceptionDepthParams(config.perception_x_min_enable,
-                                                 config.perception_front_weight);
-        trajOptPtr_->updatePerceptionDepthBand(config.perception_depth_band);
-        trajOptPtr_->updatePerceptionCenteringPolicy(config.perception_no_descend_uv_thr,
-                                                     config.perception_no_descend_w);
-        trajOptPtr_->updatePerceptionRobustDelta(config.perception_robust_delta);
+                                            config.perception_dmax,
+                                            config.perception_switch_dist);
+        trajOptPtr_->setUseGaoCollisionModel(config.use_gao_collision_model);
       }
     };
     dyn_server_->setCallback(cb);

@@ -23,9 +23,6 @@ class TrajOpt {
   int N_, K_, dim_t_, dim_p_;
   // weight for time regularization term
   double rhoT_, rhoVt_;
-  // Weight for MINCO snap (energy) cost. This scales BOTH cost and gradients
-  // of getTrajSnapCost()/calGrads_CT chain so that |gradP| can be tuned.
-  double rhoSnap_ = 1.0;
   // collision avoiding and dynamics paramters
   double vmax_, amax_;
   double rhoP_, rhoV_, rhoA_;
@@ -37,28 +34,30 @@ class TrajOpt {
     // squared distance gating range [dmin, dmax]
     double perception_dmin_ = 0.0;
     double perception_dmax_ = 0.0;
-  // depth gating for perception projection (camera x axis)
-  // When x_cam_raw is too small/negative, projection becomes unstable.
-  // We switch to a smooth "push-to-front" penalty.
-  double perception_x_min_enable_ = 0.2;
-  double perception_front_weight_ = 1.0;
+    // Gao et al. 2024 Perching Constraints
+    double l_bar_ = 0.0; // Terminal position offset
+    double r_bar_ = 0.0; // Drone bottom disk radius
+    double h_bar_ = 0.0; // Drone bottom disk height
+    double rhoNu_ = 0.0; // Terminal tangential velocity penalty
+    double rhoCollision_ = 0.0; // SE(3) collision penalty
+    double rhoTerminalPos_ = 0.0; // Terminal position penalty
+    double rhoTerminalAtt_ = 0.0; // Terminal attitude penalty
+    bool use_gao_collision_model_ = true; // Switch for collision model
 
-  // projection depth gate smooth band (meters)
-  double perception_depth_band_ = 0.3;
+    // camera intrinsics (Downward)
+    double cam_down_fx_ = 0.0, cam_down_fy_ = 0.0, cam_down_cx_ = 0.0, cam_down_cy_ = 0.0;
+    // body->camera extrinsic (Downward)
+    Eigen::Quaterniond q_bc_down_{1, 0, 0, 0};
+    Eigen::Vector3d t_bc_down_{0, 0, 0};
 
-  // Heuristic: discourage descending until the target is roughly centered in uv_norm.
-  // When uv_err > no_descend_uv_thr, we penalize v_z < 0 with weight no_descend_w.
-  double perception_no_descend_uv_thr_ = 0.25;
-  double perception_no_descend_w_ = 200.0;
+    // camera intrinsics (Front)
+    double cam_front_fx_ = 0.0, cam_front_fy_ = 0.0, cam_front_cx_ = 0.0, cam_front_cy_ = 0.0;
+    // body->camera extrinsic (Front)
+    Eigen::Quaterniond q_bc_front_{1, 0, 0, 0};
+    Eigen::Vector3d t_bc_front_{0, 0, 0};
 
-  // Robust loss scale for perception projection error (uv_norm).
-  // Used by Pseudo-Huber on r = ||uv||. Larger -> closer to L2, smaller -> more robust.
-  double perception_robust_delta_ = 1.0;
-    // camera intrinsics
-    double cam_fx_ = 0.0, cam_fy_ = 0.0, cam_cx_ = 0.0, cam_cy_ = 0.0;
-    // body->camera extrinsic
-    Eigen::Quaterniond q_bc_{1, 0, 0, 0};
-    Eigen::Vector3d t_bc_{0, 0, 0};
+    // Perception switch threshold (horizontal distance)
+    double perception_switch_dist_ = 1.0;
 
   // Protect runtime-updated tuning parameters.
   mutable std::mutex tuning_mtx_;
@@ -126,27 +125,49 @@ class TrajOpt {
                                     Eigen::Vector3d& grada,
                                     Eigen::Vector3d& grad_car_p,
                                     double& cost);
+  bool grad_cost_perching_collision_gao(const Eigen::Vector3d& pos,
+                                        const Eigen::Vector3d& acc,
+                                        const Eigen::Vector3d& car_p,
+                                        Eigen::Vector3d& gradp,
+                                        Eigen::Vector3d& grada,
+                                        Eigen::Vector3d& grad_car_p,
+                                        double& cost);
+  bool grad_cost_perching_collision_original(const Eigen::Vector3d& pos,
+                                             const Eigen::Vector3d& acc,
+                                             const Eigen::Vector3d& car_p,
+                                             Eigen::Vector3d& gradp,
+                                             Eigen::Vector3d& grada,
+                                             Eigen::Vector3d& grad_car_p,
+                                             double& cost);
 
-    bool grad_cost_perception(const Eigen::Vector3d& pos,
-                                                        const Eigen::Vector3d& acc,
-                                                        const Eigen::Vector3d& car_p,
-                                                        Eigen::Vector3d& gradp,
-                                                        Eigen::Vector3d& grada,
-                                                        Eigen::Vector3d& grad_car_p,
-                                                        double& cost);
+  bool grad_cost_visibility(const Eigen::Vector3d& pos,
+                            const Eigen::Vector3d& acc,
+                            const Eigen::Vector3d& car_p,
+                            Eigen::Vector3d& gradp,
+                            Eigen::Vector3d& grada,
+                            Eigen::Vector3d& grad_car_p,
+                            double& cost);
   bool check_collilsion(const Eigen::Vector3d& pos,
                         const Eigen::Vector3d& acc,
                         const Eigen::Vector3d& car_p);
+  bool check_collilsion_gao(const Eigen::Vector3d& pos,
+                            const Eigen::Vector3d& acc,
+                            const Eigen::Vector3d& car_p);
+  bool check_collilsion_original(const Eigen::Vector3d& pos,
+                                 const Eigen::Vector3d& acc,
+                                 const Eigen::Vector3d& car_p);
 
   // Runtime tuning (used by dynamic_reconfigure).
   // Thread-safe: acquires a mutex and updates internal cached parameters.
   void updatePerceptionParams(const double rhoPerception,
                               const double perception_dmin,
-                              const double perception_dmax) {
+                              const double perception_dmax,
+                              const double perception_switch_dist) {
     std::lock_guard<std::mutex> lk(tuning_mtx_);
     rhoPerception_ = rhoPerception;
     perception_dmin_ = perception_dmin;
     perception_dmax_ = perception_dmax;
+    perception_switch_dist_ = perception_switch_dist;
   }
 
   void setUsePerception(const bool use_perception) {
@@ -159,6 +180,16 @@ class TrajOpt {
     return use_perception_;
   }
 
+  void setUseGaoCollisionModel(const bool use_gao) {
+    std::lock_guard<std::mutex> lk(tuning_mtx_);
+    use_gao_collision_model_ = use_gao;
+  }
+
+  bool getUseGaoCollisionModel() const {
+    std::lock_guard<std::mutex> lk(tuning_mtx_);
+    return use_gao_collision_model_;
+  }
+
   void getPerceptionParams(double& rhoPerception,
                            double& perception_dmin,
                            double& perception_dmax) const {
@@ -166,107 +197,6 @@ class TrajOpt {
     rhoPerception = rhoPerception_;
     perception_dmin = perception_dmin_;
     perception_dmax = perception_dmax_;
-  }
-
-  void updatePerceptionDepthParams(const double x_min_enable,
-                                   const double front_weight) {
-    std::lock_guard<std::mutex> lk(tuning_mtx_);
-    perception_x_min_enable_ = x_min_enable;
-    perception_front_weight_ = front_weight;
-  }
-
-  void getPerceptionDepthParams(double& x_min_enable,
-                                double& front_weight) const {
-    std::lock_guard<std::mutex> lk(tuning_mtx_);
-    x_min_enable = perception_x_min_enable_;
-    front_weight = perception_front_weight_;
-  }
-
-  void updatePerceptionCenteringPolicy(const double no_descend_uv_thr,
-                                       const double no_descend_w) {
-    std::lock_guard<std::mutex> lk(tuning_mtx_);
-    perception_no_descend_uv_thr_ = no_descend_uv_thr;
-    perception_no_descend_w_ = no_descend_w;
-  }
-
-  void getPerceptionCenteringPolicy(double& no_descend_uv_thr,
-                                    double& no_descend_w) const {
-    std::lock_guard<std::mutex> lk(tuning_mtx_);
-    no_descend_uv_thr = perception_no_descend_uv_thr_;
-    no_descend_w = perception_no_descend_w_;
-  }
-
-  void updatePerceptionDepthBand(const double depth_band) {
-    std::lock_guard<std::mutex> lk(tuning_mtx_);
-    perception_depth_band_ = depth_band;
-  }
-
-  double getPerceptionDepthBand() const {
-    std::lock_guard<std::mutex> lk(tuning_mtx_);
-    return perception_depth_band_;
-  }
-
-  void updatePerceptionRobustDelta(const double delta) {
-    std::lock_guard<std::mutex> lk(tuning_mtx_);
-    perception_robust_delta_ = delta;
-  }
-
-  double getPerceptionRobustDelta() const {
-    std::lock_guard<std::mutex> lk(tuning_mtx_);
-    return perception_robust_delta_;
-  }
-
-  // Runtime tuning for optimization weights (penalty coefficients).
-  // NOTE: some of these weights are used inside addTimeIntPenalty() and other
-  //       cost terms. We protect updates with tuning_mtx_ to avoid race with the
-  //       optimizer thread.
-  void updateWeights(const double rhoT,
-                     const double rhoP,
-                     const double rhoV,
-                     const double rhoA,
-                     const double rhoVt,
-                     const double rhoThrust,
-                     const double rhoOmega,
-                     const double rhoPerchingCollision) {
-    std::lock_guard<std::mutex> lk(tuning_mtx_);
-    rhoT_ = rhoT;
-    rhoP_ = rhoP;
-    rhoV_ = rhoV;
-    rhoA_ = rhoA;
-    rhoVt_ = rhoVt;
-    rhoThrust_ = rhoThrust;
-    rhoOmega_ = rhoOmega;
-    rhoPerchingCollision_ = rhoPerchingCollision;
-  }
-
-  // Runtime tuning for snap cost weight.
-  void updateRhoSnap(const double rhoSnap) {
-    std::lock_guard<std::mutex> lk(tuning_mtx_);
-    rhoSnap_ = rhoSnap;
-  }
-
-  double getRhoSnap() const {
-    std::lock_guard<std::mutex> lk(tuning_mtx_);
-    return rhoSnap_;
-  }
-
-  void getWeights(double& rhoT,
-                  double& rhoP,
-                  double& rhoV,
-                  double& rhoA,
-                  double& rhoVt,
-                  double& rhoThrust,
-                  double& rhoOmega,
-                  double& rhoPerchingCollision) const {
-    std::lock_guard<std::mutex> lk(tuning_mtx_);
-    rhoT = rhoT_;
-    rhoP = rhoP_;
-    rhoV = rhoV_;
-    rhoA = rhoA_;
-    rhoVt = rhoVt_;
-    rhoThrust = rhoThrust_;
-    rhoOmega = rhoOmega_;
-    rhoPerchingCollision = rhoPerchingCollision_;
   }
 
  private:

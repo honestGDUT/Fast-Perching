@@ -418,7 +418,15 @@ Visualization Manager:
     - Class: rviz/Marker
       Enabled: true
       Marker Topic: /down_fov_detector/down_fov/ray_marker
-      Name: Marker
+      Name: Down FOV Marker
+      Namespaces:
+        down_fov_ray: true
+      Queue Size: 100
+      Value: true
+    - Class: rviz/Marker
+      Enabled: true
+      Marker Topic: /front_fov_detector/front_fov/ray_marker
+      Name: Front FOV Marker
       Namespaces:
         down_fov_ray: true
       Queue Size: 100

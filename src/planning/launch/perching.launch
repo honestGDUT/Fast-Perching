@@ -8,12 +8,14 @@
     <node pkg="odom_visualization" name="odom_visualization" type="odom_visualization" output="screen">
       <remap from="~odom" to="odom" />
       <param name="robot_scale" value="1.0"/>
+      <param name="max_dis" value="8.0"/>
     </node>
 
     <!-- Down-view FOV visualization (a second instance with a fixed rotation offset) -->
     <node pkg="odom_visualization" name="odom_visualization_down" type="odom_visualization" output="screen">
       <remap from="~odom" to="odom" />
       <param name="robot_scale" value="1.0"/>
+      <param name="max_dis" value="4.0"/>
       <!-- Rotate the FOV from forward-looking to downward-looking.
            Conventions: body/fov frame x forward, y left, z up.
            NOTE: if it looks reversed, flip the sign of pitch or add yaw=pi. -->
@@ -46,6 +48,7 @@
       <remap from="~target" to="/target/odom"/>
 
       <param name="plan_hz" value="5"/>
+      <param name="perception_switch_dist" value="4.0"/>
 
       <param name="K" value="16"/>
       <param name="vmax" value="6.0"/>
@@ -70,6 +73,15 @@
       <param name="rhoOmega" value="100000.0"/>
       <param name="rhoPerchingCollision" value="1000000.0"/>
 
+      <!-- Gao et al. 2024 Perching Constraints -->
+      <param name="l_bar" value="0.02"/>
+      <param name="r_bar" value="0.13"/>
+      <param name="h_bar" value="0.05"/>
+      <param name="rhoNu" value="100000.0"/>
+      <param name="rhoCollision" value="1000000.0"/>
+      <param name="rhoTerminalPos" value="100000.0"/>
+      <param name="rhoTerminalAtt" value="100000.0"/>
+
       <!-- ===== Perception (image-space) cost & visualization =====
            If enabled, traj_opt will publish the target projection and a ray marker.
            Topics (under this node namespace):
@@ -82,7 +94,7 @@
              <vis_perception_prefix>/text_marker (visualization_msgs/Marker)
       -->
       <param name="use_perception" value="true"/>
-      <param name="rhoPerception" value="5500"/>
+      <param name="rhoPerception" value="0.012"/>
       <!-- distance gating window [dmin, dmax] in meters -->
       <param name="perception_dmin" value="0.1"/>
       <param name="perception_dmax" value="8.0"/>
@@ -103,11 +115,11 @@
       <param name="vis_perception_every_n" value="10"/>
       <param name="vis_perception_prefix" value="perception"/>
 
-      <param name="perching_px" value="4.0"/>
+      <param name="perching_px" value="3.0"/>
       <param name="perching_py" value="0.0"/>
       <!-- <param name="perching_pz" value="1.0"/> -->
       <!-- <param name="perching_pz" value="1.5"/> -->
-      <param name="perching_pz" value="4.5"/>
+      <param name="perching_pz" value="6.0"/>
       <param name="perching_vx" value="2.0"/>
       <param name="perching_vy" value="0.0"/>
       <param name="perching_vz" value="0.0"/>

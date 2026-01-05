@@ -1,0 +1,52 @@
+<launch>
+  <!-- Topics -->
+  <arg name="drone_odom_topic" default="/drone0/odom"/>
+  <arg name="target_odom_topic" default="/drone0/planning/target_odom"/>
+
+  <!-- Camera intrinsics (pinhole) -->
+  <arg name="width" default="640"/>
+  <arg name="height" default="480"/>
+  <!-- Defaults match odom_visualization's FOV: |uv_norm.x|<=0.82, |uv_norm.y|<=0.64 -->
+  <arg name="fx" default="390.2439024390244"/>
+  <arg name="fy" default="375.0"/>
+  <arg name="cx" default="320"/>
+  <arg name="cy" default="240"/>
+
+  <!-- Downward Camera Node -->
+  <node pkg="fov_detection" type="down_fov_detector_node" name="down_fov_detector" output="screen">
+    <param name="drone_odom_topic" value="$(arg drone_odom_topic)"/>
+    <param name="target_odom_topic" value="$(arg target_odom_topic)"/>
+    <param name="out_prefix" value="down_fov"/>
+
+    <param name="width" value="$(arg width)"/>
+    <param name="height" value="$(arg height)"/>
+    <param name="fx" value="$(arg fx)"/>
+    <param name="fy" value="$(arg fy)"/>
+    <param name="cx" value="$(arg cx)"/>
+    <param name="cy" value="$(arg cy)"/>
+
+    <!-- Downward looking: pitch = 90 deg -->
+    <param name="R_bc_roll" value="0.0"/>
+    <param name="R_bc_pitch" value="1.57079632679"/>
+    <param name="R_bc_yaw" value="0.0"/>
+  </node>
+
+  <!-- Front Camera Node -->
+  <node pkg="fov_detection" type="down_fov_detector_node" name="front_fov_detector" output="screen">
+    <param name="drone_odom_topic" value="$(arg drone_odom_topic)"/>
+    <param name="target_odom_topic" value="$(arg target_odom_topic)"/>
+    <param name="out_prefix" value="front_fov"/>
+
+    <param name="width" value="$(arg width)"/>
+    <param name="height" value="$(arg height)"/>
+    <param name="fx" value="$(arg fx)"/>
+    <param name="fy" value="$(arg fy)"/>
+    <param name="cx" value="$(arg cx)"/>
+    <param name="cy" value="$(arg cy)"/>
+
+    <!-- Front looking: pitch = 0 deg -->
+    <param name="R_bc_roll" value="0.0"/>
+    <param name="R_bc_pitch" value="0.0"/>
+    <param name="R_bc_yaw" value="0.0"/>
+  </node>
+</launch>

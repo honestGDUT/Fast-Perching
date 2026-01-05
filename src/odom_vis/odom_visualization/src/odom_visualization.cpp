@@ -545,6 +545,7 @@ int main(int argc, char** argv) {
   n.param("fov_offset_roll", fov_offset_roll, fov_offset_roll);
   n.param("fov_offset_pitch", fov_offset_pitch, fov_offset_pitch);
   n.param("fov_offset_yaw", fov_offset_yaw, fov_offset_yaw);
+  n.param("max_dis", max_dis_, 4.0);
   Eigen::AngleAxisd Rx(fov_offset_roll, Eigen::Vector3d::UnitX());
   Eigen::AngleAxisd Ry(fov_offset_pitch, Eigen::Vector3d::UnitY());
   Eigen::AngleAxisd Rz(fov_offset_yaw, Eigen::Vector3d::UnitZ());

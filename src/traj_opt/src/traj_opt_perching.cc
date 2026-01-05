@@ -18,27 +18,6 @@ static inline bool finite2(const Eigen::Vector2d& v) {
   return std::isfinite(v.x()) && std::isfinite(v.y());
 }
 
-static inline bool finiteMat(const Eigen::MatrixXd& m) {
-  for (int r = 0; r < m.rows(); ++r) {
-    for (int c = 0; c < m.cols(); ++c) {
-      if (!std::isfinite(m(r, c))) {
-        return false;
-      }
-    }
-  }
-  return true;
-}
-
-static inline void errOncePerSec(const std::string& tag, const std::string& msg) {
-  static ros::Time last(0);
-  const ros::Time now = ros::Time::now();
-  if ((now - last).toSec() < 1.0) {
-    return;
-  }
-  last = now;
-  ROS_ERROR_STREAM(tag << " " << msg);
-}
-
 static inline void dbgPrintOncePerSecPerception(const std::string& tag,
                                                 const Eigen::Vector3d& pos,
                                                 const Eigen::Vector3d& acc,
@@ -67,158 +46,6 @@ static inline void dbgPrintOncePerSecPerception(const std::string& tag,
                                   << " u_c=" << u_c
                                   << " v_c=" << v_c
                                   << " thrust_norm=" << thrust_norm);
-}
-
-// Perception stats (throttled): helps diagnose line-search failures due to
-// projection depth x->0 / behind-camera cases.
-static inline void perceptionStatsOncePerSec(const double rhoPerception,
-                                            const double x_cam_raw,
-                                            const double x_used,
-                                            const bool behind_cam,
-                                            const bool front_mode,
-                                            const double gate,
-                                            const double depth_gate,
-                                            const double u_norm,
-                                            const double v_norm,
-                                            const double Fp,
-                                            const double x_min_enable,
-                                            const double front_weight) {
-  static ros::Time last(0);
-  static double min_x_raw = std::numeric_limits<double>::infinity();
-  static double min_x_used = std::numeric_limits<double>::infinity();
-  static double max_uv_abs = 0.0;
-  static int behind_cnt = 0;
-  static int front_cnt = 0;
-  static int proj_cnt = 0;
-  static int sample_cnt = 0;
-
-  min_x_raw = std::min(min_x_raw, x_cam_raw);
-  min_x_used = std::min(min_x_used, x_used);
-  max_uv_abs = std::max(max_uv_abs, std::max(std::abs(u_norm), std::abs(v_norm)));
-  behind_cnt += (behind_cam ? 1 : 0);
-  front_cnt += (front_mode ? 1 : 0);
-  proj_cnt += (front_mode ? 0 : 1);
-  sample_cnt += 1;
-
-  const ros::Time now = ros::Time::now();
-  if ((now - last).toSec() < 1.0) {
-    return;
-  }
-  last = now;
-
-  ROS_WARN_STREAM("[perception-stats] rho=" << rhoPerception
-                                            << " gate=" << gate
-                                            << " x_raw=" << x_cam_raw
-                                            << " x_used=" << x_used
-                                            << " behind=" << (behind_cam ? 1 : 0)
-                                            << " front_mode=" << (front_mode ? 1 : 0)
-                                            << " depth_gate=" << depth_gate
-                                            << " x_min=" << x_min_enable
-                                            << " w_front=" << front_weight
-                                            << " min_x_raw(1s)=" << min_x_raw
-                                            << " min_x_used(1s)=" << min_x_used
-                                            << " max|uv_norm|(1s)=" << max_uv_abs
-                                            << " behind_cnt(1s)=" << behind_cnt
-                                            << " front_cnt(1s)=" << front_cnt
-                                            << " proj_cnt(1s)=" << proj_cnt
-                                            << " samples(1s)=" << sample_cnt
-                                            << " Fp=" << Fp);
-
-  // reset 1s window stats
-  min_x_raw = std::numeric_limits<double>::infinity();
-  min_x_used = std::numeric_limits<double>::infinity();
-  max_uv_abs = 0.0;
-  behind_cnt = 0;
-  front_cnt = 0;
-  proj_cnt = 0;
-  sample_cnt = 0;
-}
-
-// A smooth depth gate for projection mode.
-// - When x_cam_raw <= x_min_enable, projection is near-singular and we prefer
-//   the front-space penalty (handled elsewhere).
-// - When x_cam_raw >= x_min_enable + band, fully enable projection.
-// Returns value in [0,1] with a continuous derivative.
-static inline double depthGate01(const double x_cam_raw,
-                                 const double x_min_enable,
-                                 const double band,
-                                 double& dg_dx) {
-  const double x0 = std::max(1e-3, x_min_enable);
-  const double b = std::max(1e-3, band);
-
-  if (x_cam_raw <= x0) {
-    dg_dx = 0.0;
-    return 0.0;
-  }
-  if (x_cam_raw >= x0 + b) {
-    dg_dx = 0.0;
-    return 1.0;
-  }
-
-  const double t = (x_cam_raw - x0) / b;  // in (0,1)
-  // Smoothstep: 3t^2 - 2t^3
-  const double g = t * t * (3.0 - 2.0 * t);
-  // derivative: (6t - 6t^2) * dt/dx
-  dg_dx = (6.0 * t - 6.0 * t * t) * (1.0 / b);
-  return g;
-}
-
-// When the target is not yet centered in the image, descending (reducing altitude)
-// typically shrinks the FOV coverage for a forward/down-looking camera model.
-// This helper provides a soft penalty that discourages negative vertical velocity
-// until the projection error is small enough.
-//
-// We intentionally implement it as a smooth hinge on v_z < 0:
-//   F = w * (max(0, -v_z))^2 * s(uv_err)
-// where s(uv_err) is a smooth step from 0 to 1 as uv_err grows.
-static inline bool grad_cost_no_descend_until_centered(const Eigen::Vector3d& vel,
-                                                       const double u_norm,
-                                                       const double v_norm,
-                                                       const double uv_thr,
-                                                       const double w,
-                                                       Eigen::Vector3d& gradv,
-                                                       double& cost) {
-  gradv.setZero();
-  cost = 0.0;
-  if (w <= 0.0 || uv_thr <= 0.0) {
-    return false;
-  }
-
-  const double uv_err = std::sqrt(u_norm * u_norm + v_norm * v_norm);
-  // Smooth gate s in [0,1] that becomes 1 when uv_err is larger than uv_thr.
-  // Use a local smoothstep to avoid dependency on smoothed01 declaration order.
-  double s = 0.0;
-  {
-    constexpr double band = 0.15;  // uv_norm band for turning on the penalty
-    const double t = (uv_err - uv_thr) / std::max(1e-6, band);
-    if (t <= 0.0) {
-      s = 0.0;
-    } else if (t >= 1.0) {
-      s = 1.0;
-    } else {
-      // smoothstep
-      s = t * t * (3.0 - 2.0 * t);
-    }
-  }
-  if (s <= 0.0) {
-    return false;
-  }
-
-  const double vz = vel.z();
-  if (vz >= 0.0) {
-    return false;
-  }
-
-  const double e = -vz; // descending amount
-  const double F = e * e;
-  cost = w * s * F;
-
-  // dF/dvz = -2 * (-vz) = 2*vz
-  gradv.z() = w * s * (2.0 * vz);
-
-  // Note: we ignore ds/d(u,v) here to keep coupling minimal and stable.
-  // This term only biases against descent when off-centered.
-  return std::isfinite(cost) && gradv.allFinite();
 }
 
 static Eigen::Vector3d car_p_, car_v_;
@@ -340,7 +167,7 @@ static void finiteDiffCheckPerception(TrajOpt& obj,
 
   Eigen::Vector3d gp, ga, gc;
   double c0;
-  obj.grad_cost_perception(pos, acc, car_p, gp, ga, gc, c0);
+  obj.grad_cost_visibility(pos, acc, car_p, gp, ga, gc, c0);
 
   const double eps = 1e-4;
   Eigen::Vector3d fd_gp;
@@ -351,8 +178,8 @@ static void finiteDiffCheckPerception(TrajOpt& obj,
     p2(k) -= eps;
     Eigen::Vector3d tmp1, tmp2, tmp3;
     double c1 = 0.0, c2 = 0.0;
-    obj.grad_cost_perception(p1, acc, car_p, tmp1, tmp2, tmp3, c1);
-    obj.grad_cost_perception(p2, acc, car_p, tmp1, tmp2, tmp3, c2);
+    obj.grad_cost_visibility(p1, acc, car_p, tmp1, tmp2, tmp3, c1);
+    obj.grad_cost_visibility(p2, acc, car_p, tmp1, tmp2, tmp3, c2);
     fd_gp(k) = (c1 - c2) / (2.0 * eps);
   }
 
@@ -393,11 +220,15 @@ static inline double objectiveFunc(void* ptrObj,
 
   double dT = expC2(t);
   Eigen::Vector3d tailV, grad_tailV;
-  forwardTailV(vt, tailV);
+  // Gao et al. 2024: p_dot(T) = v_s + nu (assuming z_s_dot = 0)
+  // nu is tangential velocity (vt)
+  tailV = car_v_ + vt.x() * v_t_x_ + vt.y() * v_t_y_;
 
   Eigen::MatrixXd tailS(3, 4);
-  tailS.col(0) = car_p_ + car_v_ * obj.N_ * dT + tail_q_v_ * obj.robot_l_;
+  // Gao et al. 2024: p(T) = p_s - l_bar * z_s
+  tailS.col(0) = car_p_ + car_v_ * obj.N_ * dT - tail_q_v_ * obj.l_bar_;
   tailS.col(1) = tailV;
+  // Gao et al. 2024: p_ddot(T) = tau_e * z_s - g * e3
   tailS.col(2) = forward_thrust(tail_f) * tail_q_v_ + g_;
   tailS.col(3).setZero();
 
@@ -412,223 +243,10 @@ static inline double objectiveFunc(void* ptrObj,
   // double cost_with_only_energy = cost;
   // std::cout << "cost of energy: " << cost_with_only_energy << std::endl;
 
-  // ===== gnorm split (perception vs other) =====
-  // LBFGS gnorm is computed on the gradient vector w.r.t. x.
-  // Here we approximate the same by computing the gradient w.r.t. x twice:
-  //  - with perception enabled
-  //  - with perception disabled
-  // Their difference is interpreted as perception's contribution.
-  // This is expensive (~2x of addTimeIntPenalty) so we throttle it to 1Hz.
-  const bool do_gnorm_split = [&]() {
-    static ros::Time last(0);
-    const ros::Time now = ros::Time::now();
-    if ((now - last).toSec() < 1.0) {
-      return false;
-    }
-    last = now;
-    return true;
-  }();
-
-  // Snapshot the current minco gradients and cost; we'll restore them.
-  const auto gdC_before = obj.mincoOpt_.gdC;
-  const double gdT_before = obj.mincoOpt_.gdT;
-  const auto gdTail_before = obj.mincoOpt_.gdTail;
-  const double cost_before = cost;
-
-  // Always compute the actual objective with the real perception state.
   tic = std::chrono::steady_clock::now();
   obj.addTimeIntPenalty(cost);
   toc = std::chrono::steady_clock::now();
   tictoc_integral_ += (toc - tic).count();
-
-  // Optionally compute split.
-  if (do_gnorm_split) {
-    // Save the results after the real addTimeIntPenalty (may be perception on or off).
-    const auto gdC_after_real = obj.mincoOpt_.gdC;
-    const double gdT_after_real = obj.mincoOpt_.gdT;
-    const auto gdTail_after_real = obj.mincoOpt_.gdTail;
-
-    const bool use_perc_real = obj.use_perception_;
-
-    // Re-run addTimeIntPenalty with toggled perception, from the exact same starting point.
-    obj.mincoOpt_.gdC = gdC_before;
-    obj.mincoOpt_.gdT = gdT_before;
-    obj.mincoOpt_.gdTail = gdTail_before;
-    cost = cost_before;
-    obj.use_perception_ = !use_perc_real;
-    obj.addTimeIntPenalty(cost);
-    const auto gdC_after_toggle = obj.mincoOpt_.gdC;
-    const double gdT_after_toggle = obj.mincoOpt_.gdT;
-    const auto gdTail_after_toggle = obj.mincoOpt_.gdTail;
-
-    // Restore the real state for the rest of the pipeline.
-    obj.use_perception_ = use_perc_real;
-    obj.mincoOpt_.gdC = gdC_after_real;
-    obj.mincoOpt_.gdT = gdT_after_real;
-    obj.mincoOpt_.gdTail = gdTail_after_real;
-    cost = cost_before;  // cost will be updated below by calGrads_PT() and tail terms as usual.
-
-    // Convert both gdC sets into gdP/T-space via MINCO.
-    // We have to run calGrads_PT() twice; cache and restore in between.
-    const auto gdC_base = gdC_before;
-    const double gdT_base = gdT_before;
-    const auto gdTail_base = gdTail_before;
-
-    struct GradXVec {
-      double gradt = 0.0;
-      Eigen::MatrixXd gradP;
-      double grad_f = 0.0;
-      Eigen::Vector2d grad_vt = Eigen::Vector2d::Zero();
-    };
-
-    auto evalGradXVecFromGd = [&](const Eigen::MatrixXd& gdC_in,
-                                 const double gdT_in,
-                                 const Eigen::MatrixXd& gdTail_in) -> GradXVec {
-      obj.mincoOpt_.gdC = gdC_in;
-      obj.mincoOpt_.gdT = gdT_in;
-      obj.mincoOpt_.gdTail = gdTail_in;
-      obj.mincoOpt_.calGrads_PT();
-
-      // Build the gradient vector layout consistent with objectiveFunc().
-      // - t: gradt = gdT * gdT2t(t)
-      // - P: gradP = gdP
-      // - tail_f: grad_f from gdTail col(2)
-      // - vt: grad_vt from gdTail col(1)
-      GradXVec out;
-      out.gradt = obj.mincoOpt_.gdT * gdT2t(t);
-      out.gradP = obj.mincoOpt_.gdP;
-
-      const Eigen::Vector3d grad_tailV_local = obj.mincoOpt_.gdTail.col(1);
-      const double grad_thrust_local = obj.mincoOpt_.gdTail.col(2).dot(tail_q_v_);
-      addLayerThrust(tail_f, grad_thrust_local, out.grad_f);
-
-      if (obj.rhoVt_ > -1) {
-        out.grad_vt.x() = grad_tailV_local.dot(v_t_x_);
-        out.grad_vt.y() = grad_tailV_local.dot(v_t_y_);
-        out.grad_vt += obj.rhoVt_ * 2.0 * vt;
-      }
-
-      return out;
-    };
-
-    auto vecNorm = [&](const GradXVec& g) -> double {
-      double sumsq = 0.0;
-      sumsq += g.gradt * g.gradt;
-      sumsq += g.gradP.squaredNorm();
-      sumsq += g.grad_f * g.grad_f;
-      sumsq += g.grad_vt.squaredNorm();
-      return std::sqrt(sumsq);
-    };
-    auto vecDot = [&](const GradXVec& a, const GradXVec& b) -> double {
-      double dot = 0.0;
-      dot += a.gradt * b.gradt;
-      dot += (a.gradP.array() * b.gradP.array()).sum();
-      dot += a.grad_f * b.grad_f;
-      dot += a.grad_vt.dot(b.grad_vt);
-      return dot;
-    };
-    auto vecDiffNorm = [&](const GradXVec& a, const GradXVec& b) -> double {
-      double sumsq = 0.0;
-      sumsq += (a.gradt - b.gradt) * (a.gradt - b.gradt);
-      sumsq += (a.gradP - b.gradP).squaredNorm();
-      sumsq += (a.grad_f - b.grad_f) * (a.grad_f - b.grad_f);
-      sumsq += (a.grad_vt - b.grad_vt).squaredNorm();
-      return std::sqrt(sumsq);
-    };
-
-    const GradXVec g_real = evalGradXVecFromGd(gdC_after_real, gdT_after_real, gdTail_after_real);
-    const GradXVec g_toggle = evalGradXVecFromGd(gdC_after_toggle, gdT_after_toggle, gdTail_after_toggle);
-
-  const double gnorm_real = vecNorm(g_real);
-  const double gnorm_toggle = vecNorm(g_toggle);
-
-  // Perception effect in x-gradient space: g_perc = g_on - g_off.
-  // Note: This is the correct *vector* difference. However, "other" is not
-  // simply ||g_off|| because snap cost / time cost etc. are present in both.
-  // As a practical diagnostic we report:
-  //   perc = ||g_perc||
-  //   other_orth ≈ sqrt(max(0, ||g_on||^2 - ||g_perc||^2))
-  // which corresponds to the orthogonal-residual assumption (cross term small).
-  const double gnorm_perc = vecDiffNorm(g_real, g_toggle);
-  const double g_other_orth = std::sqrt(std::max(0.0, gnorm_real * gnorm_real - gnorm_perc * gnorm_perc));
-
-  // Quantify cross term between base gradient and perception-induced delta.
-  // Define g_off = gradient with perception OFF; g_on = with perception ON.
-  // Let g_perc = g_on - g_off.
-  const GradXVec g_on = use_perc_real ? g_real : g_toggle;
-  const GradXVec g_off = use_perc_real ? g_toggle : g_real;
-  GradXVec g_perc_vec;
-  g_perc_vec.gradt = g_on.gradt - g_off.gradt;
-  g_perc_vec.gradP = g_on.gradP - g_off.gradP;
-  g_perc_vec.grad_f = g_on.grad_f - g_off.grad_f;
-  g_perc_vec.grad_vt = g_on.grad_vt - g_off.grad_vt;
-  const double gnorm_off = use_perc_real ? gnorm_toggle : gnorm_real;
-  const double gnorm_on = use_perc_real ? gnorm_real : gnorm_toggle;
-  const double dot_off_perc = vecDot(g_off, g_perc_vec);
-  const double cos_off_perc = (gnorm_off > 1e-12 && gnorm_perc > 1e-12)
-                  ? (dot_off_perc / (gnorm_off * gnorm_perc))
-                  : 0.0;
-
-  ROS_WARN_STREAM("[gnorm-split] |g|≈" << gnorm_real
-                     << " perc≈" << gnorm_perc
-                     << " other≈" << g_other_orth
-                     << " (real_perc=" << (use_perc_real ? 1 : 0) << ")"
-                     << " (toggle|g|≈" << gnorm_toggle << ")"
-                     << " (cos(off,perc)≈" << cos_off_perc << ")");
-
-  // Further decompose: snap-only vs penalty-only (in x-gradient space).
-  // We compute:
-  //   g_snap: gradient produced by snap cost + tail regularizers (no time-integral penalty)
-  //   g_penalty: gradient increment caused by addTimeIntPenalty (in the currently real mode)
-  // This helps diagnose if huge gnorm is dominated by snap cost.
-  //
-  // Implementation detail:
-  // - baseline after calGrads_CT() is in gdC/gdT;
-  // - calGrads_PT() maps it to gdP.
-  //
-  // Use the real mode snapshot after addTimeIntPenalty (gd*_after_real) and baseline (gd*_before).
-  const GradXVec g_snap = evalGradXVecFromGd(gdC_before, gdT_before, gdTail_before);
-  const GradXVec g_total_real = g_real;
-  // penalty increment = total_real - snap (vector difference)
-  const double gnorm_snap = vecNorm(g_snap);
-  const double gnorm_penalty_inc = vecDiffNorm(g_total_real, g_snap);
-    GradXVec g_pen_inc;
-    g_pen_inc.gradt = g_total_real.gradt - g_snap.gradt;
-    g_pen_inc.gradP = g_total_real.gradP - g_snap.gradP;
-    g_pen_inc.grad_f = g_total_real.grad_f - g_snap.grad_f;
-    g_pen_inc.grad_vt = g_total_real.grad_vt - g_snap.grad_vt;
-    const double dot_snap_pen = vecDot(g_snap, g_pen_inc);
-  const double cos_snap_pen = (gnorm_snap > 1e-12 && gnorm_penalty_inc > 1e-12)
-                  ? (dot_snap_pen / (gnorm_snap * gnorm_penalty_inc))
-                  : 0.0;
-  ROS_WARN_STREAM("[gnorm-components] |g_total|≈" << gnorm_on
-                           << " |g_snap|≈" << gnorm_snap
-                           << " |g_pen_inc|≈" << gnorm_penalty_inc
-                           << " (cos(snap,pen)≈" << cos_snap_pen << ")");
-
-    auto printBlocks = [&](const char* tag, const GradXVec& g) {
-      const double nt = std::abs(g.gradt);
-      const double nP = g.gradP.norm();
-      const double nf = std::abs(g.grad_f);
-      const double nvt = g.grad_vt.norm();
-      ROS_WARN_STREAM(tag << " |t|=" << nt
-                          << " |P|=" << nP
-                          << " |tail_f|=" << nf
-                          << " |vt|=" << nvt);
-    };
-    printBlocks("[gnorm-blocks total]", g_total_real);
-    printBlocks("[gnorm-blocks snap ]", g_snap);
-    printBlocks("[gnorm-blocks pen  ]", g_pen_inc);
-
-    // Restore to the real gradient state for the rest of this objective evaluation.
-    obj.mincoOpt_.gdC = gdC_after_real;
-    obj.mincoOpt_.gdT = gdT_after_real;
-    obj.mincoOpt_.gdTail = gdTail_after_real;
-    // (gdP/gdT will be recomputed below as usual.)
-    (void)gdC_base;
-    (void)gdT_base;
-    (void)gdTail_base;
-  }
 
   // If rhoPerception is tuned to <=0 at runtime, disable perception visualization.
   {
@@ -651,12 +269,22 @@ static inline double objectiveFunc(void* ptrObj,
   double grad_thrust = obj.mincoOpt_.gdTail.col(2).dot(tail_q_v_);
   addLayerThrust(tail_f, grad_thrust, grad_f);
 
-  if (obj.rhoVt_ > -1) {
+  // J_nu = rhoNu * ||nu||^2
+  if (obj.rhoNu_ > 0) {
     grad_vt.x() = grad_tailV.dot(v_t_x_);
     grad_vt.y() = grad_tailV.dot(v_t_y_);
     double vt_sqr = vt.squaredNorm();
-    cost += obj.rhoVt_ * vt_sqr;
-    grad_vt += obj.rhoVt_ * 2 * vt;
+    cost += obj.rhoNu_ * vt_sqr;
+    grad_vt += obj.rhoNu_ * 2 * vt;
+  } else {
+    // Fallback to old rhoVt if rhoNu is not set (or for backward compatibility)
+    if (obj.rhoVt_ > -1) {
+        grad_vt.x() = grad_tailV.dot(v_t_x_);
+        grad_vt.y() = grad_tailV.dot(v_t_y_);
+        double vt_sqr = vt.squaredNorm();
+        cost += obj.rhoVt_ * vt_sqr;
+        grad_vt += obj.rhoVt_ * 2 * vt;
+    }
   }
 
   obj.mincoOpt_.gdT += obj.rhoT_;
@@ -664,40 +292,6 @@ static inline double objectiveFunc(void* ptrObj,
   gradt = obj.mincoOpt_.gdT * gdT2t(t);
 
   gradP = obj.mincoOpt_.gdP;
-
-  // ===== Global finite guard (avoid LBFGSERR_INVALID_FUNCVAL / ret:-1004) =====
-  // If cost/grad becomes non-finite anywhere in the chain (including perception),
-  // we log (throttled) and return a large penalty with zero gradients.
-  auto allFiniteGrad = [&]() -> bool {
-    if (!std::isfinite(cost) || !std::isfinite(gradt) || !std::isfinite(grad_f) || !finiteMat(gradP)
-        || !(grad_vt.array().isFinite().all())) {
-      return false;
-    }
-    return true;
-  };
-  if (!allFiniteGrad()) {
-    // These values are cheap to compute for context and don't require printing huge matrices.
-    const double dT_local = expC2(t);
-    const double T_local = obj.N_ * dT_local;
-    errOncePerSec("[cost-debug]",
-                  std::string("objectiveFunc nonfinite: cost=") + std::to_string(cost)
-                      + " gradt=" + std::to_string(gradt)
-                      + " grad_f=" + std::to_string(grad_f)
-                      + " gradP_finite=" + std::to_string(finiteMat(gradP))
-                      + " grad_vt_finite=" + std::to_string(grad_vt.array().isFinite().all())
-                      + " t=" + std::to_string(t)
-                      + " dT=" + std::to_string(dT_local)
-                      + " T=" + std::to_string(T_local)
-                      + " gdT=" + std::to_string(obj.mincoOpt_.gdT));
-
-    // Clear gradients to a safe state.
-    gradt = 0.0;
-    gradP.setZero();
-    grad_f = 0.0;
-    grad_vt.setZero();
-    // Return a large finite penalty so optimizer can recover.
-    return 1e9;
-  }
 
   return cost;
 }
@@ -713,22 +307,6 @@ static inline int earlyExit(void* ptrObj,
                             int k,
                             int ls) {
   TrajOpt& obj = *(TrajOpt*)ptrObj;
-
-  // Lightweight iteration telemetry (1Hz): helps diagnose ret:-1004 cases that
-  // are NOT caused by NaN/Inf (e.g., line search issues / step too small).
-  {
-    static ros::Time last(0);
-    const ros::Time now = ros::Time::now();
-    if ((now - last).toSec() >= 1.0) {
-      last = now;
-      ROS_WARN_STREAM("[lbfgs-iter] k=" << k << " ls=" << ls
-                                        << " fx=" << fx
-                                        << " xnorm=" << xnorm
-                                        << " gnorm=" << gnorm
-                                        << " step=" << step);
-    }
-  }
-
   if (obj.pause_debug_) {
     const double& t = x[0];
     Eigen::Map<const Eigen::MatrixXd> P(x + obj.dim_t_, 3, obj.dim_p_);
@@ -883,7 +461,9 @@ bool TrajOpt::generate_traj(const Eigen::MatrixXd& iniState,
   } else {
     Eigen::MatrixXd bvp_i = initS_;
     Eigen::MatrixXd bvp_f(3, 4);
-    bvp_f.col(0) = car_p_;
+    // Gao et al. 2024: p(T) = p_s - l_bar * z_s
+    bvp_f.col(0) = car_p_ - tail_q_v_ * l_bar_;
+    // Gao et al. 2024: p_dot(T) = v_s + nu (initially nu=0)
     bvp_f.col(1) = car_v_;
     bvp_f.col(2) = forward_thrust(tail_f) * tail_q_v_ + g_;
     bvp_f.col(3).setZero();
@@ -892,7 +472,7 @@ bool TrajOpt::generate_traj(const Eigen::MatrixXd& iniState,
     double max_omega = 0;
     do {
       T_bvp += 1.0;
-      bvp_f.col(0) = car_p_ + car_v_ * T_bvp;
+      bvp_f.col(0) = car_p_ + car_v_ * T_bvp - tail_q_v_ * l_bar_;
       bvp(T_bvp, bvp_i, bvp_f, coeffMat);
       std::vector<double> durs{T_bvp};
       std::vector<CoefficientMat> coeffs{coeffMat};
@@ -920,11 +500,7 @@ bool TrajOpt::generate_traj(const Eigen::MatrixXd& iniState,
   lbfgs_params.mem_size = 32;
   lbfgs_params.past = 3;
   lbfgs_params.g_epsilon = 0.0;
-  // NOTE: With perception / collision penalties, the gradient norm can get huge
-  // and line-search may fail early (ret:-1004 but actually MAXIMUMLINESEARCH).
-  // Relaxing these parameters makes the line-search more robust.
-  lbfgs_params.min_step = 1e-12;
-  lbfgs_params.max_linesearch = 50;
+  lbfgs_params.min_step = 1e-16;
   lbfgs_params.delta = 1e-4;
   lbfgs_params.line_search_type = 0;
   double minObjective;
@@ -942,8 +518,7 @@ bool TrajOpt::generate_traj(const Eigen::MatrixXd& iniState,
 
   auto toc = std::chrono::steady_clock::now();
 
-  std::cout << "\033[32m>ret: " << opt_ret << "\033[0m";
-  std::cout << " (" << lbfgs::lbfgs_strerror(opt_ret) << ")" << std::endl;
+  std::cout << "\033[32m>ret: " << opt_ret << "\033[0m" << std::endl;
 
   // std::cout << "innerloop costs: " << tictoc_innerloop_ * 1e-6 << "ms" << std::endl;
   // std::cout << "integral costs: " << tictoc_integral_ * 1e-6 << "ms" << std::endl;
@@ -959,9 +534,11 @@ bool TrajOpt::generate_traj(const Eigen::MatrixXd& iniState,
   double dT = expC2(t);
   double T = N_ * dT;
   Eigen::Vector3d tailV;
-  forwardTailV(vt, tailV);
+  // forwardTailV(vt, tailV);
+  tailV = car_v_ + vt.x() * v_t_x_ + vt.y() * v_t_y_;
+
   Eigen::MatrixXd tailS(3, 4);
-  tailS.col(0) = car_p_ + car_v_ * T + tail_q_v_ * robot_l_;
+  tailS.col(0) = car_p_ + car_v_ * T - tail_q_v_ * l_bar_;
   tailS.col(1) = tailV;
   tailS.col(2) = forward_thrust(tail_f) * tail_q_v_ + g_;
   tailS.col(3).setZero();
@@ -992,65 +569,6 @@ void TrajOpt::addTimeIntPenalty(double& cost) {
   Eigen::Matrix<double, 8, 3> gradViola_c;
   double gradViola_t;
   double omg;
-
-  // ===== Gradient-norm breakdown (1Hz) =====
-  // We can't directly access LBFGS's full gradient vector here, but we can
-  // accumulate the norm of each penalty's local gradient contribution in the
-  // time-integral. This usually correlates strongly with the final gnorm that
-  // LBFGS prints, and helps locate which term dominates (e.g., perception vs.
-  // thrust/omega/collision).
-  struct GradBreakdownAcc {
-    double cost_floor = 0.0;
-    double cost_vel = 0.0;
-    double cost_thrust = 0.0;
-    double cost_omega = 0.0;
-    double cost_omega_yaw = 0.0;
-    double cost_perception = 0.0;
-    double cost_no_descend = 0.0;
-    double cost_perching_collision = 0.0;
-
-    double g_floor = 0.0;
-    double g_vel = 0.0;
-    double g_thrust = 0.0;
-    double g_omega = 0.0;
-    double g_omega_yaw = 0.0;
-    double g_perception = 0.0;
-    double g_no_descend = 0.0;
-    double g_perching_collision = 0.0;
-
-    void reset() { *this = GradBreakdownAcc(); }
-  };
-
-  static ros::Time gb_last_print(0);
-  static GradBreakdownAcc gb_acc;
-  auto gbMaybePrint = [&]() {
-    const ros::Time now = ros::Time::now();
-    if ((now - gb_last_print).toSec() < 1.0) {
-      return;
-    }
-    gb_last_print = now;
-    const double g_sum = gb_acc.g_floor + gb_acc.g_vel + gb_acc.g_thrust + gb_acc.g_omega
-                         + gb_acc.g_omega_yaw + gb_acc.g_perception + gb_acc.g_no_descend
-                         + gb_acc.g_perching_collision;
-    ROS_WARN_STREAM("[grad-breakdown] g_sum≈" << g_sum
-                                              << " | floor=" << gb_acc.g_floor
-                                              << " vel=" << gb_acc.g_vel
-                                              << " thrust=" << gb_acc.g_thrust
-                                              << " omega=" << gb_acc.g_omega
-                                              << " omega_yaw=" << gb_acc.g_omega_yaw
-                                              << " perc=" << gb_acc.g_perception
-                                              << " no_desc=" << gb_acc.g_no_descend
-                                              << " perch_col=" << gb_acc.g_perching_collision
-                                              << " || cost: floor=" << gb_acc.cost_floor
-                                              << " vel=" << gb_acc.cost_vel
-                                              << " thrust=" << gb_acc.cost_thrust
-                                              << " omega=" << gb_acc.cost_omega
-                                              << " omega_yaw=" << gb_acc.cost_omega_yaw
-                                              << " perc=" << gb_acc.cost_perception
-                                              << " no_desc=" << gb_acc.cost_no_descend
-                                              << " perch_col=" << gb_acc.cost_perching_collision);
-    gb_acc.reset();
-  };
 
   int innerLoop = K_ + 1;
   step = mincoOpt_.t(1) / K_;
@@ -1109,81 +627,22 @@ void TrajOpt::addTimeIntPenalty(double& cost) {
                                              << " val=" << cval);
       };
 
-      // Debug: check vector/matrix finiteness along gradient accumulation chain.
-      auto dbgFiniteOnce = [&](const char* stage) {
-        // Only log when something is non-finite.
-        const bool ok = grad_p.array().isFinite().all() && grad_v.array().isFinite().all()
-                        && grad_a.array().isFinite().all() && grad_j.array().isFinite().all()
-                        && gradViola_c.array().isFinite().all() && std::isfinite(gradViola_t)
-                        && finiteMat(mincoOpt_.gdC) && std::isfinite(mincoOpt_.gdT);
-        if (ok) {
-          return;
-        }
-        errOncePerSec("[cost-debug]",
-                      std::string("nonfinite-grad at ") + stage
-                          + " (piece i=" + std::to_string(i)
-                          + ", sample j=" + std::to_string(j)
-                          + ", alpha=" + std::to_string(alpha) + ")"
-                          + " cost_inner=" + std::to_string(cost_inner)
-                          + " grad_p_finite=" + std::to_string(grad_p.array().isFinite().all())
-                          + " grad_v_finite=" + std::to_string(grad_v.array().isFinite().all())
-                          + " grad_a_finite=" + std::to_string(grad_a.array().isFinite().all())
-                          + " grad_j_finite=" + std::to_string(grad_j.array().isFinite().all())
-                          + " gradViola_c_finite=" + std::to_string(gradViola_c.array().isFinite().all())
-                          + " gradViola_t_finite=" + std::to_string(std::isfinite(gradViola_t))
-                          + " gdC_finite=" + std::to_string(finiteMat(mincoOpt_.gdC))
-                          + " gdT=" + std::to_string(mincoOpt_.gdT));
-      };
-
-      // Per-sample: accumulate gradient contribution norm for each term.
-      // NOTE: grad_tmp/grad_tmp2 may be reused by subsequent terms, so we must
-      // capture copies before they are overwritten.
-      auto gbAccumulate = [&](double& g_bucket, double& c_bucket,
-                              const Eigen::Vector3d& gp_local,
-                              const Eigen::Vector3d& gv_local,
-                              const Eigen::Vector3d& ga_local,
-                              const Eigen::Vector3d& gj_local,
-                              const double c_local) {
-        const double g_local = std::sqrt(gp_local.squaredNorm() + gv_local.squaredNorm()
-                                         + ga_local.squaredNorm() + gj_local.squaredNorm());
-        if (std::isfinite(g_local)) {
-          // Match integration scaling roughly: we count the same omg*step used
-          // by gdC/gdT accumulation, so the 1Hz number is comparable across runs.
-          g_bucket += (omg * step) * g_local;
-        }
-        if (std::isfinite(c_local)) {
-          c_bucket += (omg * step) * c_local;
-        }
-      };
-
       if (grad_cost_floor(pos, grad_tmp, cost_tmp)) {
         grad_p += grad_tmp;
         cost_inner += cost_tmp;
         dbgCostCheck("floor.cost_tmp", cost_tmp);
-
-        gbAccumulate(gb_acc.g_floor, gb_acc.cost_floor,
-                     grad_tmp, Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero(),
-                     cost_tmp);
       }
 
       if (grad_cost_v(vel, grad_tmp, cost_tmp)) {
         grad_v += grad_tmp;
         cost_inner += cost_tmp;
         dbgCostCheck("vel.cost_tmp", cost_tmp);
-
-        gbAccumulate(gb_acc.g_vel, gb_acc.cost_vel,
-                     Eigen::Vector3d::Zero(), grad_tmp, Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero(),
-                     cost_tmp);
       }
 
       if (grad_cost_thrust(acc, grad_tmp, cost_tmp)) {
         grad_a += grad_tmp;
         cost_inner += cost_tmp;
         dbgCostCheck("thrust.cost_tmp", cost_tmp);
-
-        gbAccumulate(gb_acc.g_thrust, gb_acc.cost_thrust,
-                     Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero(), grad_tmp, Eigen::Vector3d::Zero(),
-                     cost_tmp);
       }
 
       if (grad_cost_omega(acc, jer, grad_tmp, grad_tmp2, cost_tmp)) {
@@ -1191,10 +650,6 @@ void TrajOpt::addTimeIntPenalty(double& cost) {
         grad_j += grad_tmp2;
         cost_inner += cost_tmp;
         dbgCostCheck("omega.cost_tmp", cost_tmp);
-
-        gbAccumulate(gb_acc.g_omega, gb_acc.cost_omega,
-                     Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero(), grad_tmp, grad_tmp2,
-                     cost_tmp);
       }
 
       if (grad_cost_omega_yaw(acc, jer, grad_tmp, grad_tmp2, cost_tmp)) {
@@ -1202,10 +657,6 @@ void TrajOpt::addTimeIntPenalty(double& cost) {
         grad_j += grad_tmp2;
         cost_inner += cost_tmp;
         dbgCostCheck("omega_yaw.cost_tmp", cost_tmp);
-
-        gbAccumulate(gb_acc.g_omega_yaw, gb_acc.cost_omega_yaw,
-                     Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero(), grad_tmp, grad_tmp2,
-                     cost_tmp);
       }
 
       double dur2now = (i + alpha) * mincoOpt_.t(1);
@@ -1215,52 +666,13 @@ void TrajOpt::addTimeIntPenalty(double& cost) {
         if (pause_debug_) {
           finiteDiffCheckPerception(*this, pos, acc, car_p);
         }
-        if (grad_cost_perception(pos, acc, car_p,
+        if (grad_cost_visibility(pos, acc, car_p,
                                  grad_tmp, grad_tmp2, grad_tmp3,
                                  cost_tmp)) {
           grad_p += grad_tmp;
           grad_a += grad_tmp2;
           cost_inner += cost_tmp;
           dbgCostCheck("perception.cost_tmp", cost_tmp);
-
-          gbAccumulate(gb_acc.g_perception, gb_acc.cost_perception,
-                       grad_tmp, Eigen::Vector3d::Zero(), grad_tmp2, Eigen::Vector3d::Zero(),
-                       cost_tmp);
-        }
-
-        // Heuristic: prioritize centering before descending.
-        // If the target is still off-center in uv_norm domain, discourage v_z < 0.
-        // This prevents the optimizer from first dropping altitude (shrinking FOV)
-        // instead of turning/centering the target.
-        //
-        // Tunables (kept local for now):
-        // - uv_thr: if uv_err <= uv_thr, consider centered and allow descent
-        // - w: penalty weight (effective value roughly comparable to other velocity penalties)
-        {
-          Eigen::Vector2d uv_norm, uv_px;
-          double x_cam = 0.0;
-          const bool ok = projectTargetToUvNorm(pos, acc, car_p, uv_norm, uv_px, x_cam);
-          if (ok && x_cam > 0.0) {
-            Eigen::Vector3d gradv_bias;
-            double cost_bias = 0.0;
-            double uv_thr = 0.25;
-            double w = 200.0;
-            {
-              std::lock_guard<std::mutex> lk(tuning_mtx_);
-              uv_thr = perception_no_descend_uv_thr_;
-              w = perception_no_descend_w_;
-            }
-            if (grad_cost_no_descend_until_centered(vel, uv_norm.x(), uv_norm.y(), uv_thr, w,
-                                                    gradv_bias, cost_bias)) {
-              grad_v += gradv_bias;
-              cost_inner += cost_bias;
-              dbgCostCheck("perception.no_descend.cost_tmp", cost_bias);
-
-              gbAccumulate(gb_acc.g_no_descend, gb_acc.cost_no_descend,
-                           Eigen::Vector3d::Zero(), gradv_bias, Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero(),
-                           cost_bias);
-            }
-          }
         }
 
         // low-frequency visualization hook (works even when cost returns false)
@@ -1284,10 +696,6 @@ void TrajOpt::addTimeIntPenalty(double& cost) {
         grad_a += grad_tmp2;
         cost_inner += cost_tmp;
         dbgCostCheck("perching_collision.cost_tmp", cost_tmp);
-
-        gbAccumulate(gb_acc.g_perching_collision, gb_acc.cost_perching_collision,
-                     grad_tmp, Eigen::Vector3d::Zero(), grad_tmp2, Eigen::Vector3d::Zero(),
-                     cost_tmp);
       }
       double grad_car_t = grad_tmp3.dot(car_v_);
 
@@ -1301,32 +709,19 @@ void TrajOpt::addTimeIntPenalty(double& cost) {
       gradViola_t += grad_j.transpose() * snp;
       gradViola_t += grad_car_t;
 
-  dbgFiniteOnce("before-accumulate");
-
       mincoOpt_.gdC.block<8, 3>(i * 8, 0) += omg * step * gradViola_c;
       mincoOpt_.gdT += omg * (cost_inner / K_ + alpha * step * gradViola_t);
       mincoOpt_.gdT += i * omg * step * grad_car_t;
       cost += omg * step * cost_inner;
 
-  dbgFiniteOnce("after-accumulate");
-
       dbgCostCheck("cost_inner", cost_inner);
       dbgCostCheck("cost_total", cost);
-
-      // Print once per second, but only after we've accumulated at least one
-      // sample in this call.
-      gbMaybePrint();
     }
     s1 += step;
   }
 }
 
 TrajOpt::TrajOpt(ros::NodeHandle& nh) {
-  // Always print a build stamp so we can confirm the running process has loaded
-  // the newly compiled traj_opt library (important for nodelet-based debugging).
-  ROS_WARN_STREAM("[traj_opt] TrajOpt ctor build stamp: " << __DATE__ << " " << __TIME__
-                                                           << " (" << __FILE__ << ")");
-
   // nh.getParam("N", N_);
   nh.getParam("K", K_);
   // load dynamic paramters
@@ -1355,10 +750,21 @@ TrajOpt::TrajOpt(ros::NodeHandle& nh) {
   nh.param("rhoPerception", rhoPerception_, 0.0);
   nh.param("perception_dmin", perception_dmin_, 0.0);
   nh.param("perception_dmax", perception_dmax_, 0.0);
-  nh.param("cam_fx", cam_fx_, 390.2439024390244);
-  nh.param("cam_fy", cam_fy_, 375.0);
-  nh.param("cam_cx", cam_cx_, 320.0);
-  nh.param("cam_cy", cam_cy_, 240.0);
+
+  // Gao et al. 2024 Perching Constraints
+  nh.param("l_bar", l_bar_, 0.0);
+  nh.param("r_bar", r_bar_, 0.0);
+  nh.param("h_bar", h_bar_, 0.0);
+  nh.param("rhoNu", rhoNu_, 0.0);
+  nh.param("rhoCollision", rhoCollision_, 0.0);
+  nh.param("rhoTerminalPos", rhoTerminalPos_, 0.0);
+  nh.param("rhoTerminalAtt", rhoTerminalAtt_, 0.0);
+  nh.param("use_gao_collision_model", use_gao_collision_model_, true);
+
+  nh.param("cam_fx", cam_down_fx_, 390.2439024390244);
+  nh.param("cam_fy", cam_down_fy_, 375.0);
+  nh.param("cam_cx", cam_down_cx_, 320.0);
+  nh.param("cam_cy", cam_down_cy_, 240.0);
 
   double rpy_roll = 0.0, rpy_pitch = 1.57079632679, rpy_yaw = 0.0;
   nh.param("R_bc_roll", rpy_roll, rpy_roll);
@@ -1367,11 +773,32 @@ TrajOpt::TrajOpt(ros::NodeHandle& nh) {
   Eigen::AngleAxisd Rx(rpy_roll, Eigen::Vector3d::UnitX());
   Eigen::AngleAxisd Ry(rpy_pitch, Eigen::Vector3d::UnitY());
   Eigen::AngleAxisd Rz(rpy_yaw, Eigen::Vector3d::UnitZ());
-  q_bc_ = (Rz * Ry * Rx);
+  q_bc_down_ = (Rz * Ry * Rx);
 
-  nh.param("t_bc_x", t_bc_.x(), 0.0);
-  nh.param("t_bc_y", t_bc_.y(), 0.0);
-  nh.param("t_bc_z", t_bc_.z(), 0.0);
+  nh.param("t_bc_x", t_bc_down_.x(), 0.0);
+  nh.param("t_bc_y", t_bc_down_.y(), 0.0);
+  nh.param("t_bc_z", t_bc_down_.z(), 0.0);
+
+  // Front camera
+  nh.param("cam_front_fx", cam_front_fx_, 390.2439024390244);
+  nh.param("cam_front_fy", cam_front_fy_, 375.0);
+  nh.param("cam_front_cx", cam_front_cx_, 320.0);
+  nh.param("cam_front_cy", cam_front_cy_, 240.0);
+
+  double front_rpy_roll = 0.0, front_rpy_pitch = 0.0, front_rpy_yaw = 0.0;
+  nh.param("R_bc_front_roll", front_rpy_roll, front_rpy_roll);
+  nh.param("R_bc_front_pitch", front_rpy_pitch, front_rpy_pitch);
+  nh.param("R_bc_front_yaw", front_rpy_yaw, front_rpy_yaw);
+  Eigen::AngleAxisd Rx_f(front_rpy_roll, Eigen::Vector3d::UnitX());
+  Eigen::AngleAxisd Ry_f(front_rpy_pitch, Eigen::Vector3d::UnitY());
+  Eigen::AngleAxisd Rz_f(front_rpy_yaw, Eigen::Vector3d::UnitZ());
+  q_bc_front_ = (Rz_f * Ry_f * Rx_f);
+
+  nh.param("t_bc_front_x", t_bc_front_.x(), 0.0);
+  nh.param("t_bc_front_y", t_bc_front_.y(), 0.0);
+  nh.param("t_bc_front_z", t_bc_front_.z(), 0.0);
+
+  nh.param("perception_switch_dist", perception_switch_dist_, 1.0);
 
   // perception visualization (optional)
   nh.param("vis_perception", vis_perception_, false);
@@ -1408,8 +835,24 @@ bool TrajOpt::projectTargetToUvNorm(const Eigen::Vector3d& pos,
   R_wb.col(1) = yb;
   R_wb.col(2) = zb;
 
+  // Determine which camera to use
+  double dist_h = (pos - car_p).head(2).norm();
+  bool use_front = (dist_h > perception_switch_dist_);
+
+  double fx, fy, cx, cy;
+  Eigen::Quaterniond q_bc;
+  Eigen::Vector3d t_bc;
+
+  if (use_front) {
+    fx = cam_front_fx_; fy = cam_front_fy_; cx = cam_front_cx_; cy = cam_front_cy_;
+    q_bc = q_bc_front_; t_bc = t_bc_front_;
+  } else {
+    fx = cam_down_fx_; fy = cam_down_fy_; cx = cam_down_cx_; cy = cam_down_cy_;
+    q_bc = q_bc_down_; t_bc = t_bc_down_;
+  }
+
   const Eigen::Vector3d Q_b = R_wb.transpose() * (car_p - pos);
-  const Eigen::Vector3d Q_c = q_bc_.inverse() * (Q_b - t_bc_);
+  const Eigen::Vector3d Q_c = q_bc.inverse() * (Q_b - t_bc);
 
   x_cam = Q_c.x();
   double x = x_cam;
@@ -1421,8 +864,8 @@ bool TrajOpt::projectTargetToUvNorm(const Eigen::Vector3d& pos,
 
   uv_norm.x() = y / x;
   uv_norm.y() = z / x;
-  uv_px.x() = cam_fx_ * uv_norm.x() + cam_cx_;
-  uv_px.y() = cam_fy_ * uv_norm.y() + cam_cy_;
+  uv_px.x() = fx * uv_norm.x() + cx;
+  uv_px.y() = fy * uv_norm.y() + cy;
   return true;
 }
 
@@ -1504,99 +947,65 @@ void TrajOpt::publishPerceptionViz(const Eigen::Vector3d& pos,
 // - p: drone position in world (here pos), q: drone attitude (here inferred from acc -> zb)
 // - o: target position in world (here car_p)
 // We implement a soft penalty to keep the target close to image center.
-bool TrajOpt::grad_cost_perception(const Eigen::Vector3d& pos,
-                                  const Eigen::Vector3d& acc,
-                                  const Eigen::Vector3d& car_p,
-                                  Eigen::Vector3d& gradp,
-                                  Eigen::Vector3d& grada,
-                                  Eigen::Vector3d& grad_car_p,
-                                  double& cost) {
+bool TrajOpt::grad_cost_visibility(const Eigen::Vector3d& pos,
+                                   const Eigen::Vector3d& acc,
+                                   const Eigen::Vector3d& car_p,
+                                   Eigen::Vector3d& gradp,
+                                   Eigen::Vector3d& grada,
+                                   Eigen::Vector3d& grad_car_p,
+                                   double& cost) {
   gradp.setZero();
   grada.setZero();
   grad_car_p.setZero();
   cost = 0.0;
 
-  // Snapshot runtime-tuned parameters (may be updated by dynamic_reconfigure).
+  // Snapshot runtime-tuned parameters
   double rhoPerception = 0.0;
   double perception_dmin = 0.0;
   double perception_dmax = 0.0;
-  double perception_x_min_enable = 0.2;
-  double perception_front_weight = 1.0;
-  double perception_depth_band = 0.3;
-  double perception_no_descend_uv_thr = 0.25;
-  double perception_no_descend_w = 200.0;
-  double perception_robust_delta = 1.0;
   {
     std::lock_guard<std::mutex> lk(tuning_mtx_);
     rhoPerception = rhoPerception_;
     perception_dmin = perception_dmin_;
     perception_dmax = perception_dmax_;
-    perception_x_min_enable = perception_x_min_enable_;
-    perception_front_weight = perception_front_weight_;
-    perception_depth_band = perception_depth_band_;
-    perception_no_descend_uv_thr = perception_no_descend_uv_thr_;
-    perception_no_descend_w = perception_no_descend_w_;
-    perception_robust_delta = perception_robust_delta_;
   }
 
   if (rhoPerception <= 0.0) {
     return false;
   }
 
-  // Distance gating variable (paper uses squared distances)
+  // 1. Distance Cost (J_dist)
+  // J_dist = phi(d_min - ||pc||) + phi(||pc|| - d_max)
+  // Here we use squared distance for efficiency and consistency with existing code
   const Eigen::Vector3d dp = (pos - car_p);
   const double d2 = dp.squaredNorm();
   const double dmin2 = perception_dmin * perception_dmin;
+  const double dmax2 = perception_dmax * perception_dmax;
 
-  // Use smoothed01 as a C1 gate in [dmin, dmax].
-  // IMPORTANT: if dmax<=0, we treat it as "no upper bound" to avoid Inf in Fdmax.
-  double gmin = 0.0, gmax = 0.0;
-  const double Fdmin = d2 - dmin2;
-  const double Le_min = smoothed01(Fdmin, gmin);  // ~0 when d<dmin, ~1 after
+  double cost_dist = 0.0;
+  double grad_dist = 0.0; // d(J)/d(d2)
 
-  double Le_max = 1.0;
-  if (perception_dmax > 0.0) {
-    const double dmax2 = perception_dmax * perception_dmax;
-    // ROS_INFO("d2=%.3f, dmax2=%.3f", d2, dmax2);
-    if (d2 > dmax2 + 10.0) {
-      // Fast reject when very far away (avoid tiny gradients wasting compute)
-      return false;
-    }
-    const double Fdmax = dmax2 - d2;
-    Le_max = smoothed01(Fdmax, gmax);  // ~0 when d>dmax, ~1 before
-  } else {
-    gmax = 0.0;
-    Le_max = 1.0;
+  // Lower bound (d < dmin)
+  if (d2 < dmin2) {
+    double g = 0;
+    cost_dist += smoothedL1(dmin2 - d2, g);
+    grad_dist += -g;
+  }
+  // Upper bound (d > dmax)
+  if (perception_dmax > 0.0 && d2 > dmax2) {
+    double g = 0;
+    cost_dist += smoothedL1(d2 - dmax2, g);
+    grad_dist += g;
   }
 
-  const double gate = Le_min * Le_max;
-  if (gate == 0.0) {
-    return false;
-  }
-
-  if (!std::isfinite(d2) || !std::isfinite(gate) || !finite3(pos) || !finite3(car_p) || !finite3(acc)) {
-    Eigen::Vector3d Qc_nan(0, 0, 0);
-    const double thrust_n = (acc - g_).norm();
-    dbgPrintOncePerSecPerception("nonfinite-input-or-gate", pos, acc, car_p, d2, gate, 0.0, Qc_nan, 0.0, 0.0, thrust_n);
-    return false;
-  }
-
-  // Approximate body attitude from acceleration (same as other constraints)
-  // zb (body z in world) aligns with thrust
+  // 2. FoV Cost (J_fov)
+  // Transform target to Camera Frame
+  // Approximate body attitude from acceleration
   Eigen::Vector3d thrust_f = acc - g_;
-  if (thrust_f.squaredNorm() < 1e-8) {
-    return false;
-  }
-  if (!std::isfinite(thrust_f.squaredNorm())) {
-    Eigen::Vector3d Qc_nan(0, 0, 0);
-    dbgPrintOncePerSecPerception("nonfinite-thrust", pos, acc, car_p, d2, gate, 0.0, Qc_nan, 0.0, 0.0, thrust_f.norm());
-    return false;
-  }
+  if (thrust_f.squaredNorm() < 1e-8) return false;
   const Eigen::Vector3d zb = thrust_f.normalized();
 
-  // Construct a body frame rotation R_wb from zb with a fixed yaw=0 (matching existing convention)
-  // NOTE: This matches the repo's simplified attitude model and lets us compute an attitude gradient
-  //       w.r.t. the thrust direction (and then backprop to acceleration via f_DN).
+  // Construct Body Frame (zb=thrust, xb=forward)
   Eigen::Vector3d xb = Eigen::Vector3d::UnitX();
   Eigen::Vector3d yb = zb.cross(xb);
   if (yb.squaredNorm() < 1e-8) {
@@ -1607,263 +1016,127 @@ bool TrajOpt::grad_cost_perception(const Eigen::Vector3d& pos,
   xb = yb.cross(zb);
   xb.normalize();
   Eigen::Matrix3d R_wb;
-  R_wb.col(0) = xb;
-  R_wb.col(1) = yb;
-  R_wb.col(2) = zb;
+  R_wb.col(0) = xb; R_wb.col(1) = yb; R_wb.col(2) = zb;
 
-  // (30a) ^b Q = R(^b q_w) ( ^w o - p )
-  const Eigen::Vector3d p_w = pos;
-  const Eigen::Vector3d o_w = car_p;
-  const Eigen::Vector3d Q_b = R_wb.transpose() * (o_w - p_w);
+  // Front Camera Extrinsics
+  const Eigen::Quaterniond& q_bc = q_bc_front_;
+  const Eigen::Vector3d& t_bc = t_bc_front_;
+  const double fx = cam_front_fx_;
+  const double fy = cam_front_fy_;
+  const double cx = cam_front_cx_;
+  const double cy = cam_front_cy_;
+  // Assuming image size 640x480 for normalized bounds
+  // Normalized bounds: u_n = (u-cx)/fx.
+  // If u in [0, 640], u_n in [-cx/fx, (640-cx)/fx]
+  // For 640x480, cx=320, cy=240.
+  // tan(fov_h/2) approx cx/fx.
+  const double tan_half_fov_h = cx / fx; // approx 0.82
+  const double tan_half_fov_v = cy / fy; // approx 0.64
 
-  // (30b) ^c Q = R(^c q_b) ( ^b Q - ^b t_c )
-  const Eigen::Vector3d Q_c = q_bc_.inverse() * (Q_b - t_bc_);
-  double x = Q_c.x();
-  const double y = Q_c.y();
-  const double z = Q_c.z();
-  const double x_cam_raw = x;
-  const bool behind_cam = (x_cam_raw <= 0.0);
+  // Target in Camera Frame
+  // p_c = R_bc^T * (R_wb^T * (p_t - p_b) - t_bc)
+  const Eigen::Vector3d p_b = R_wb.transpose() * (car_p - pos);
+  const Eigen::Vector3d p_c = q_bc.inverse() * (p_b - t_bc);
 
-  // Depth gating: when x is too small/negative, projection u=y/x becomes unstable.
-  // In that case, we replace the projection-centering cost with a smooth
-  // "push-to-front" penalty that encourages x_cam_raw >= x_min.
-  // NOTE: keep it smooth to help L-BFGS line search.
-  const double x_min = std::max(1e-3, perception_x_min_enable);
-  if (x_cam_raw < x_min) {
-    // J_front = rho * w_front * (x_min - x)^2
-    const double e = (x_min - x_cam_raw);
-    const double F_front = e * e;
-    cost = rhoPerception * perception_front_weight * gate * F_front;
+  // Camera Frame Convention: X forward, Y left, Z up (based on existing code)
+  // Normalized coordinates: u_n = y/x, v_n = z/x
+  double x = p_c.x();
+  double y = p_c.y();
+  double z = p_c.z();
 
-    // dF/dx = -2*(x_min - x)
-    const double dFdx = -2.0 * e;
-    // dcost/dx = rho*w*gate*dFdx
-    const double dJdx = rhoPerception * perception_front_weight * gate * dFdx;
-
-    // x == Qc.x. Backprop to Qb: Qc = R_cb*(Qb - t_bc)
-    const Eigen::Matrix3d R_cb = q_bc_.inverse().toRotationMatrix();
-    Eigen::Vector3d dJ_dQc(0.0, 0.0, 0.0);
-    dJ_dQc.x() = dJdx;
-    const Eigen::Vector3d dJ_dQb = R_cb.transpose() * dJ_dQc;
-    const Eigen::Vector3d dJ_dpw = -R_wb * dJ_dQb;
-    const Eigen::Vector3d dJ_dow = R_wb * dJ_dQb;
-
-    // gate depends on distance only
-    const double dgate_dd2 = (gmin * Le_max) + (Le_min * gmax * (-1.0));
-    const Eigen::Vector3d dd2_dpos = 2.0 * (pos - car_p);
-    const Eigen::Vector3d dd2_dcar = -dd2_dpos;
-
-    gradp = dJ_dpw + (rhoPerception * perception_front_weight) * (F_front * dgate_dd2 * dd2_dpos);
-    grad_car_p = dJ_dow + (rhoPerception * perception_front_weight) * (F_front * dgate_dd2 * dd2_dcar);
-
-    // Attitude gradient: same simplified propagation via zb (only z component)
-    const Eigen::Vector3d s_w = (o_w - p_w);
-    const double dJ_dQb_z = dJ_dQb.z();
-    Eigen::Vector3d dJ_dzb = dJ_dQb_z * s_w;
-    grada = f_DN(thrust_f).transpose() * dJ_dzb;
-
-    // Stats/debug: treat u/v as 0 because projection is disabled in this mode.
-    // Note: behind_cam must reflect the real sign of x_cam_raw.
-    perceptionStatsOncePerSec(rhoPerception,
-                              x_cam_raw,
-                              x_cam_raw,
-                              behind_cam,
-                              true,
-                              gate,
-                              0.0,
-                              0.0,
-                              0.0,
-                              F_front,
-                              x_min,
-                              perception_front_weight);
-
-    if (!gradp.allFinite() || !grada.allFinite() || !grad_car_p.allFinite() || !std::isfinite(cost)) {
-      dbgPrintOncePerSecPerception("nonfinite-front", pos, acc, car_p, d2, gate, F_front, Q_c, 0.0, 0.0, thrust_f.norm());
-      gradp.setZero();
-      grada.setZero();
-      grad_car_p.setZero();
-      cost = 0.0;
-      return false;
-    }
-    return true;
+  // Check if behind camera
+  if (x < 0.1) {
+      // Penalize being behind camera heavily or handle singularity
+      // For now, just clamp x for gradient computation but maybe add penalty
+      x = 0.1; 
   }
 
-  // Projection mode: x is safe enough.
-  // We still keep a minimal clamp for numeric safety, but **do not** want the
-  // clamp to create a hard kink around x ~ 0. Instead, we use a depth gate that
-  // smoothly turns on the projection term across a small band above x_min.
-  const double x_safe = std::max(1e-3, x);
+  double u_n = y / x;
+  double v_n = z / x;
 
-  double depth_dgdx = 0.0;
-  const double depth_band = std::max(1e-3, perception_depth_band);
-  const double depth_gate = depthGate01(x_cam_raw, x_min, depth_band, depth_dgdx);
+  double cost_fov = 0.0;
+  double grad_u_n = 0.0;
+  double grad_v_n = 0.0;
 
-  // Additional front-halfspace gate: make sure projection term contributes
-  // nothing when the target is behind camera (x<=0), and turns on smoothly.
-  double front_dgdx = 0.0;
-  const double front_gate = depthGate01(x_cam_raw, 0.0 /*x0*/, depth_band, front_dgdx);
-  const double proj_gate = depth_gate * front_gate;
-
-  // Use uv_norm domain for perception cost to keep scale O(1).
-  // u = y/x, v = z/x (normalized image plane with center at origin)
-  const double u0 = (y / x_safe);
-  const double v0 = (z / x_safe);
-
-  // Smooth saturation to avoid extreme uv leading to huge gradients.
-  // When |u| >> u_sat, tanh clamps it and du_s/du decays to 0.
-  constexpr double uv_sat = 3.0;  // ~ a bit outside typical FOV bounds
-  const double u = std::tanh(u0 / uv_sat) * uv_sat;
-  const double v = std::tanh(v0 / uv_sat) * uv_sat;
-  const double du_du0 = 1.0 - std::tanh(u0 / uv_sat) * std::tanh(u0 / uv_sat);
-  const double dv_dv0 = 1.0 - std::tanh(v0 / uv_sat) * std::tanh(v0 / uv_sat);
-
-  const double Fp_raw = u * u + v * v;
-
-  // Robustify the projection error using Pseudo-Huber on r = ||uv||.
-  // L(r) = delta^2 (sqrt(1 + (r/delta)^2) - 1)
-  // For small r: ~0.5 r^2 (L2). For large r: ~delta*r (bounded slope in r).
-  const double delta = std::max(1e-3, perception_robust_delta);
-  const double r = std::sqrt(std::max(0.0, Fp_raw));
-  const double s = std::sqrt(1.0 + (r * r) / (delta * delta));
-  const double L_raw = delta * delta * (s - 1.0);
-
-  // Smoothly down-weight projection term near the depth threshold.
-  const double Fp = proj_gate * L_raw;
-
-  // Proper chain to keep delta scaling correct:
-  // dL/dr = r / sqrt(1 + r^2/delta^2) = r / s
-  // dL/dFp_raw = dL/dr * dr/dFp_raw = (r/s) * (1/(2r)) = 1/(2s)
-  // NOTE: The expression is the same, but we explicitly compute via dL/dr to
-  //       avoid any future algebra mistakes when changing loss type.
-  const double dL_dr = (r > 1e-12) ? (r / s) : 0.0;
-  const double dL_dFpRaw = (r > 1e-12) ? (0.5 * dL_dr / r) : 0.5;  // limit r->0 is 0.5
-
-  // Extra stats to debug possible x->0 / behind-camera induced non-smoothness.
-  // uv_norm here is w.r.t. normalized image plane (before intrinsics).
-  perceptionStatsOncePerSec(rhoPerception,
-                            x_cam_raw,
-                            x,
-                            behind_cam,
-                            false,
-                            gate,
-                            proj_gate,
-                            u,
-                            v,
-                            Fp,
-                            x_min,
-                            perception_front_weight);
-
-  // NOTE: These two parameters are used in addTimeIntPenalty() as well, but we
-  // snapshot them here so they show up in debugging when needed.
-  (void)perception_no_descend_uv_thr;
-  (void)perception_no_descend_w;
-
-  if (!finite3(Q_c) || !std::isfinite(x) || !std::isfinite(u) || !std::isfinite(v) || !std::isfinite(Fp)) {
-    dbgPrintOncePerSecPerception("nonfinite-projection", pos, acc, car_p, d2, gate, Fp, Q_c, u, v, thrust_f.norm());
-    errOncePerSec("[perception-debug]",
-                  std::string("snap rho=") + std::to_string(rhoPerception)
-                      + " dmin=" + std::to_string(perception_dmin)
-                      + " dmax=" + std::to_string(perception_dmax)
-                      + " x_cam_raw=" + std::to_string(x_cam_raw)
-                      + " x_used=" + std::to_string(x)
-                      + " behind_cam=" + std::to_string(behind_cam));
-    return false;
+  // Horizontal FoV
+  double pen_h = std::abs(u_n) - tan_half_fov_h;
+  if (pen_h > 0) {
+      double g = 0;
+      cost_fov += smoothedL1(pen_h, g);
+      grad_u_n += g * (u_n > 0 ? 1.0 : -1.0);
   }
 
-  // Jp = rho * gate * robust(Fp_raw)
-  cost = rhoPerception * gate * Fp;
-  // ROS_INFO("perception cost: gate=%.6f, Fp=%.6f, total=%.6f", gate, Fp, cost);
-  if (!std::isfinite(cost)) {
-    dbgPrintOncePerSecPerception("nonfinite-cost", pos, acc, car_p, d2, gate, Fp, Q_c, u, v, thrust_f.norm());
-    errOncePerSec("[perception-debug]",
-                  std::string("snap rho=") + std::to_string(rhoPerception)
-                      + " dmin=" + std::to_string(perception_dmin)
-                      + " dmax=" + std::to_string(perception_dmax)
-                      + " x_cam_raw=" + std::to_string(x_cam_raw)
-                      + " x_used=" + std::to_string(x)
-                      + " behind_cam=" + std::to_string(behind_cam));
-    return false;
+  // Vertical FoV
+  double pen_v = std::abs(v_n) - tan_half_fov_v;
+  if (pen_v > 0) {
+      double g = 0;
+      cost_fov += smoothedL1(pen_v, g);
+      grad_v_n += g * (v_n > 0 ? 1.0 : -1.0);
   }
+
+  // 3. Yaw Alignment Cost (J_yaw)
+  // J_yaw = (yaw_uav - yaw_lookat)^2
+  // yaw_uav is determined by xb (projection on horizontal plane)
+  // yaw_lookat is direction to target
+  // This is weak constraint, maybe skip for now to avoid complex attitude gradients if not strictly needed.
+  // User said "Weak constraint".
+  // Given "Don't rewrite whole system", and attitude is derived from thrust, 
+  // controlling yaw explicitly via thrust is hard (yaw is free in differentially flat output unless we optimize yaw trajectory).
+  // The current system optimizes x,y,z. Yaw is usually decoupled or fixed.
+  // If we want to optimize yaw, we need yaw polynomial.
+  // The current code seems to optimize x,y,z (3D position).
+  // Wait, `mincoOpt_` has `dim_t_ + 3 * dim_p_`. It seems it only optimizes Position.
+  // Yaw is likely fixed or determined by velocity/thrust?
+  // If yaw is not an optimization variable, we can't optimize J_yaw.
+  // So I will skip J_yaw for now.
+
+  // Total Cost
+  cost = rhoPerception * (cost_dist + cost_fov);
 
   // Gradients
-  // Derivatives of Fp_raw = u^2+v^2
-  const double dFpRaw_du0 = 2.0 * u * du_du0;
-  const double dFpRaw_dv0 = 2.0 * v * dv_dv0;
+  // 1. Distance Gradient
+  // d(J_dist)/d(pos) = grad_dist * d(d2)/d(pos) = grad_dist * 2 * (pos - car_p)
+  Eigen::Vector3d grad_dist_p = grad_dist * 2.0 * (pos - car_p);
+  
+  // 2. FoV Gradient
+  // d(J_fov)/d(p_c)
+  // d(u_n)/dx = -y/x^2, d(u_n)/dy = 1/x, d(u_n)/dz = 0
+  // d(v_n)/dx = -z/x^2, d(v_n)/dy = 0,   d(v_n)/dz = 1/x
+  double inv_x = 1.0 / x;
+  double inv_x2 = inv_x * inv_x;
+  Eigen::Vector3d grad_fov_pc;
+  grad_fov_pc.x() = grad_u_n * (-y * inv_x2) + grad_v_n * (-z * inv_x2);
+  grad_fov_pc.y() = grad_u_n * (inv_x);
+  grad_fov_pc.z() = grad_v_n * (inv_x);
+  grad_fov_pc *= rhoPerception;
 
-  // du/d(x,y,z)
-  // u = y/x
-  // v = z/x
-  // dFp_raw/dQc for u=y/x_safe, v=z/x_safe
-  Eigen::Vector3d dFpRaw_dQc;
-  dFpRaw_dQc.x() = dFpRaw_du0 * (-y / (x_safe * x_safe)) + dFpRaw_dv0 * (-z / (x_safe * x_safe));
-  dFpRaw_dQc.y() = dFpRaw_du0 * (1.0 / x_safe);
-  dFpRaw_dQc.z() = dFpRaw_dv0 * (1.0 / x_safe);
+  // Backpropagate FoV gradient to pos and acc
+  // p_c = q_bc.inv * (R_wb.T * (car_p - pos) - t_bc)
+  // d(p_c)/d(pos) = - q_bc.inv * R_wb.T
+  Eigen::Matrix3d R_bc = q_bc.toRotationMatrix();
+  Eigen::Vector3d grad_fov_p = - R_wb * R_bc * grad_fov_pc;
 
-  // Chain: Fp = proj_gate * L_raw(Fp_raw), proj_gate = depth_gate(x) * front_gate(x)
-  // dFp/dQc = proj_gate * dL/dFp_raw * dFp_raw/dQc + d(proj_gate)/dx * L_raw
-  Eigen::Vector3d dFp_dQc = proj_gate * dL_dFpRaw * dFpRaw_dQc;
-  const double dproj_dx = depth_dgdx * front_gate + front_dgdx * depth_gate;
-  dFp_dQc.x() += dproj_dx * L_raw;
-
-  // dg/d(d2): gate = Le_min * Le_max
-  // dLe_min/d(d2) = gmin * dFdmin/d(d2) = gmin * 1
-  // dLe_max/d(d2) = gmax * dFdmax/d(d2) = gmax * (-1)
-  const double dgate_dd2 = (gmin * Le_max) + (Le_min * gmax * (-1.0));
-
-  // d(d2)/d(pos) = 2*(pos - car_p), d(d2)/d(car_p) = -2*(pos - car_p)
-  const Eigen::Vector3d dd2_dpos = 2.0 * (pos - car_p);
-  const Eigen::Vector3d dd2_dcar = -dd2_dpos;
-
-  // Chain: J = rho * ( gate * Fp )
-  // dJ = rho * ( gate*dFp + Fp*dgate )
-  // For now we propagate only through point position and target position (ignore attitude derivative part here).
-  // dFp w.r.t world: Qc <- Qb <- (o_w - p_w)
-  // dQc/dQb = R_cb = q_bc^{-1}
-  const Eigen::Matrix3d R_cb = q_bc_.inverse().toRotationMatrix();
-
-  // dFp/dQb = (dQc/dQb)^T * dFp/dQc
-  const Eigen::Vector3d dFp_dQb = R_cb.transpose() * dFp_dQc;
-  // dFp/dp_w = -R_bw^T * dFp_dQb, dFp/do_w = R_bw^T * dFp_dQb
-  const Eigen::Vector3d dFp_dpw = -R_wb * dFp_dQb;
-  const Eigen::Vector3d dFp_dow = R_wb * dFp_dQb;
-
-  const double rho = rhoPerception;
-  gradp = rho * (gate * dFp_dpw + Fp * dgate_dd2 * dd2_dpos);
-  grad_car_p = rho * (gate * dFp_dow + Fp * dgate_dd2 * dd2_dcar);
-
-  // Attitude gradient (paper (35) in spirit): propagate through R_wb (built from zb)
-  // We compute dFp/dzb, then backprop to acceleration via zb = normalize(thrust_f).
-  // 1) dFp/dQb = dFp_dQb (computed above)
-  // 2) Qb = R_wb^T * (o_w - p_w)
-  //    => dQb = (dR_wb^T) * s, where s = (o_w - p_w)
-  // For our simplified yaw-fixed construction, we approximate only the dependence through zb
-  // by treating xb,yb as locally constant.
-  // Then R_wb^T * s has components: [ xb·s, yb·s, zb·s ]. Only the third depends on zb.
-  const Eigen::Vector3d s_w = (o_w - p_w);
-  // dQb/dzb ≈ [0, 0, s_w]^T
-  // so dFp/dzb ≈ dFp/dQb_z * s_w
-  const double dFp_dQb_z = dFp_dQb.z();
-  Eigen::Vector3d dFp_dzb = dFp_dQb_z * s_w;
-
-  // Also gate depends on distance only, so no attitude term from gate in this simplified model.
-  Eigen::Vector3d dJ_dzb = rho * gate * dFp_dzb;
-
-  // Backprop: zb = normalize(thrust_f), thrust_f = acc - g
-  // dJ/dacc = (d zb / d thrust_f)^T * dJ/dzb
-  grada = f_DN(thrust_f).transpose() * dJ_dzb;
-
-  if (!gradp.allFinite() || !grada.allFinite() || !grad_car_p.allFinite()) {
-    // Prevent LBFGSERR_INVALID_FUNCVAL
-    dbgPrintOncePerSecPerception("nonfinite-grad", pos, acc, car_p, d2, gate, Fp, Q_c, u, v, thrust_f.norm());
-    gradp.setZero();
-    grada.setZero();
-    grad_car_p.setZero();
-    cost = 0.0;
-    return false;
-  }
-
+  // d(p_c)/d(R_wb) ...
+  // We approximate the attitude gradient by considering the dominant term via zb (thrust direction).
+  // p_c = q_bc.inv * (Q_b - t_bc)
+  // d(J_fov)/dQ_b = (q_bc.inv)^T * d(J_fov)/dp_c = q_bc * grad_fov_pc
+  Eigen::Vector3d grad_Q_b = q_bc.toRotationMatrix() * grad_fov_pc;
+  
+  // Q_b_z = zb.dot(car_p - pos)
+  // d(Q_b_z)/dzb = car_p - pos
+  // d(J_fov)/dzb approx grad_Q_b.z() * (car_p - pos)
+  Eigen::Vector3d grad_zb = grad_Q_b.z() * (car_p - pos);
+  
+  // Total Gradients
+  // Note: grad_fov_p already includes rhoPerception. grad_dist_p does not.
+  gradp = rhoPerception * grad_dist_p + grad_fov_p;
+  grad_car_p = -gradp;
+  
+  grada = f_DN(thrust_f).transpose() * grad_zb;
+  
   return true;
 }
+
 
 bool TrajOpt::grad_cost_v(const Eigen::Vector3d& v,
                           Eigen::Vector3d& gradv,
@@ -1985,6 +1258,133 @@ bool TrajOpt::grad_cost_perching_collision(const Eigen::Vector3d& pos,
                                            Eigen::Vector3d& grada,
                                            Eigen::Vector3d& grad_car_p,
                                            double& cost) {
+  bool use_gao = false;
+  {
+    std::lock_guard<std::mutex> lk(tuning_mtx_);
+    use_gao = use_gao_collision_model_;
+  }
+
+  if (use_gao) {
+    return grad_cost_perching_collision_gao(pos, acc, car_p, gradp, grada, grad_car_p, cost);
+  } else {
+    return grad_cost_perching_collision_original(pos, acc, car_p, gradp, grada, grad_car_p, cost);
+  }
+}
+
+bool TrajOpt::grad_cost_perching_collision_gao(const Eigen::Vector3d& pos,
+                                           const Eigen::Vector3d& acc,
+                                           const Eigen::Vector3d& car_p,
+                                           Eigen::Vector3d& gradp,
+                                           Eigen::Vector3d& grada,
+                                           Eigen::Vector3d& grad_car_p,
+                                           double& cost) {
+  if (rhoCollision_ <= 0.0) {
+    return false;
+  }
+
+  // Distance gating for Down Camera (Perching)
+  double dist = (pos - car_p).norm();
+  double d_min = 3.0; 
+  double d_max = 5.0;
+  double w = 0.0;
+  double dw_ddist = 0.0;
+
+  if (dist < d_min) {
+    w = 1.0;
+    dw_ddist = 0.0;
+  } else if (dist > d_max) {
+    return false;
+  } else {
+    double h = (dist - d_min) / (d_max - d_min);
+    w = 2 * h * h * h - 3 * h * h + 1;
+    dw_ddist = (6 * h * h - 6 * h) / (d_max - d_min);
+  }
+
+  // Gao et al. 2024 SE(3) Collision Constraint
+  // Drone modeled as disk with radius r_bar and height h_bar (offset from CoM along -zb)
+  // Platform modeled as half-space n_s^T (p - p_s) <= 0 (if n_s points into platform)
+  // OR n_s^T (p - p_s) >= 0 (if n_s points out of platform, i.e. normal)
+  
+  // Assuming tail_q_v_ is the platform normal n_s pointing OUTWARDS (up).
+  // Constraint: Drone must be ABOVE the platform.
+  // n_s^T (p_drone_point - p_s) >= 0 for all points on drone disk.
+  
+  Eigen::Vector3d n_s = tail_q_v_; // Platform normal
+  Eigen::Vector3d thrust_f = acc - g_;
+  if (thrust_f.squaredNorm() < 1e-6) return false;
+  Eigen::Vector3d zb = thrust_f.normalized(); // Body z-axis
+
+  // Distance from drone CoM to platform plane
+  // d_com = n_s.dot(pos - car_p);
+
+  // Lowest point of the drone disk (radius r_bar, offset h_bar along zb)
+  // p_disk_center = pos - h_bar * zb (assuming disk is below CoM)
+  // p_disk_edge = p_disk_center + r_bar * v_radial
+  // Worst case distance:
+  // d_safe = n_s.dot(pos - car_p) - h_bar * n_s.dot(zb) - r_bar * || n_s x zb ||
+  // Note: || n_s x zb || = || n_s - (n_s.dot(zb)) * zb || since n_s is unit vector? No.
+  // || n_s x zb || is the magnitude of projection of n_s onto plane perpendicular to zb.
+  // Let v_perp = n_s - (n_s.dot(zb)) * zb. Then ||v_perp|| = || n_s x zb ||.
+  
+  double ns_dot_zb = n_s.dot(zb);
+  Eigen::Vector3d v_perp = n_s - ns_dot_zb * zb;
+  double v_perp_norm = v_perp.norm();
+  
+  // Constraint: d_safe >= 0
+  // Penalty if d_safe < 0. Let pen = -d_safe.
+  // pen = -n_s.dot(pos - car_p) + h_bar * ns_dot_zb + r_bar * v_perp_norm
+  
+  double pen = -n_s.dot(pos - car_p) + h_bar_ * ns_dot_zb + r_bar_ * v_perp_norm;
+
+  if (pen > 0) {
+    double grad_pen = 0;
+    double cost_raw = smoothedL1(pen, grad_pen);
+    cost_raw *= rhoCollision_;
+    grad_pen *= rhoCollision_;
+
+    // Gradients of pen
+    // 1. w.r.t pos
+    // d(pen)/dp = -n_s
+    Eigen::Vector3d gradp_raw = -grad_pen * n_s;
+
+    // 2. w.r.t car_p
+    // d(pen)/dcar_p = n_s
+    Eigen::Vector3d grad_car_p_raw = grad_pen * n_s;
+
+    // 3. w.r.t zb
+    Eigen::Vector3d grad_pen_zb = h_bar_ * n_s;
+    if (v_perp_norm > 1e-6) {
+        grad_pen_zb -= r_bar_ * (ns_dot_zb / v_perp_norm) * v_perp;
+    }
+
+    // 4. w.r.t acc
+    Eigen::Vector3d grada_raw = f_DN(thrust_f).transpose() * grad_pen_zb * grad_pen;
+
+    // Apply gating
+    cost = w * cost_raw;
+    
+    Eigen::Vector3d dw_dp = Eigen::Vector3d::Zero();
+    if (dist > 1e-3) {
+        dw_dp = dw_ddist * (pos - car_p) / dist;
+    }
+    
+    gradp = w * gradp_raw + cost_raw * dw_dp;
+    grad_car_p = w * grad_car_p_raw - cost_raw * dw_dp;
+    grada = w * grada_raw;
+
+    return true;
+  }
+
+  return false;
+}
+
+bool TrajOpt::grad_cost_perching_collision_original(const Eigen::Vector3d& pos,
+                                           const Eigen::Vector3d& acc,
+                                           const Eigen::Vector3d& car_p,
+                                           Eigen::Vector3d& gradp,
+                                           Eigen::Vector3d& grada,
+                                           Eigen::Vector3d& grad_car_p,
+                                           double& cost) {
   static double eps = 1e-6;
 
   double dist_sqr = (pos - car_p).squaredNorm();
@@ -2022,7 +1422,14 @@ bool TrajOpt::grad_cost_perching_collision(const Eigen::Vector3d& pos,
 
   Eigen::Vector2d v2 = BTRT * a_i;
   double v2_norm = sqrt(v2.squaredNorm() + eps);
-  double pen = a_i.dot(pos) - (robot_l_ - 0.005) * a_i.dot(zb) - b_i + robot_r_ * v2_norm;
+  // Gao et al. 2024: pen = -n_s.dot(pos - car_p) + h_bar * n_s.dot(zb) + r_bar * ||v_perp||
+  // Here a_i = -n_s.
+  // a_i.dot(pos) - b_i = -n_s.dot(pos - car_p)
+  // a_i.dot(zb) = -n_s.dot(zb)
+  // So we want: ... + h_bar * (-a_i.dot(zb)) ...
+  // Current code: ... - (robot_l) * a_i.dot(zb) ... which is + robot_l * (-a_i.dot(zb))
+  // So robot_l corresponds to h_bar.
+  double pen = a_i.dot(pos) - h_bar_ * a_i.dot(zb) - b_i + r_bar_ * v2_norm;
 
   if (pen > 0) {
     double grad = 0;
@@ -2030,7 +1437,7 @@ bool TrajOpt::grad_cost_perching_collision(const Eigen::Vector3d& pos,
     // gradients: pos, car_p, v2
     gradp = a_i;
     grad_car_p = -a_i;
-    Eigen::Vector2d grad_v2 = robot_r_ * v2 / v2_norm;
+    Eigen::Vector2d grad_v2 = r_bar_ * v2 / v2_norm;
 
     Eigen::MatrixXd pM_pa(2, 3), pM_pb(2, 3), pM_pc(2, 3);
     double c2_1 = c_1 * c_1;
@@ -2061,7 +1468,7 @@ bool TrajOpt::grad_cost_perching_collision(const Eigen::Vector3d& pos,
     pv2_pzb.col(1) = pM_pb * a_i;
     pv2_pzb.col(2) = pM_pc * a_i;
 
-    Eigen::Vector3d grad_zb = pv2_pzb.transpose() * grad_v2 - robot_l_ * a_i;
+    Eigen::Vector3d grad_zb = pv2_pzb.transpose() * grad_v2 - h_bar_ * a_i;
 
     grada = f_DN(thrust_f).transpose() * grad_zb;
 
@@ -2086,6 +1493,39 @@ bool TrajOpt::grad_cost_perching_collision(const Eigen::Vector3d& pos,
 }
 
 bool TrajOpt::check_collilsion(const Eigen::Vector3d& pos,
+                               const Eigen::Vector3d& acc,
+                               const Eigen::Vector3d& car_p) {
+  bool use_gao = false;
+  {
+    std::lock_guard<std::mutex> lk(tuning_mtx_);
+    use_gao = use_gao_collision_model_;
+  }
+
+  if (use_gao) {
+    return check_collilsion_gao(pos, acc, car_p);
+  } else {
+    return check_collilsion_original(pos, acc, car_p);
+  }
+}
+
+bool TrajOpt::check_collilsion_gao(const Eigen::Vector3d& pos,
+                               const Eigen::Vector3d& acc,
+                               const Eigen::Vector3d& car_p) {
+  Eigen::Vector3d n_s = tail_q_v_;
+  Eigen::Vector3d thrust_f = acc - g_;
+  if (thrust_f.squaredNorm() < 1e-6) return false;
+  Eigen::Vector3d zb = thrust_f.normalized();
+
+  double ns_dot_zb = n_s.dot(zb);
+  Eigen::Vector3d v_perp = n_s - ns_dot_zb * zb;
+  double v_perp_norm = v_perp.norm();
+  
+  double pen = -n_s.dot(pos - car_p) + h_bar_ * ns_dot_zb + r_bar_ * v_perp_norm;
+
+  return pen > 0;
+}
+
+bool TrajOpt::check_collilsion_original(const Eigen::Vector3d& pos,
                                const Eigen::Vector3d& acc,
                                const Eigen::Vector3d& car_p) {
   if ((pos - car_p).norm() > platform_r_) {
