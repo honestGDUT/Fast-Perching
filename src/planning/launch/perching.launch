@@ -62,6 +62,9 @@
       <param name="perching_vx" value="2.0"/>
       <param name="perching_vy" value="0.0"/>
       <param name="perching_vz" value="0.0"/>
+      <param name="perching_ax" value="0.5"/>
+      <param name="perching_ay" value="0.0"/>
+      <param name="perching_az" value="0.0"/>
 
       <param name="perching_axis_x" value="0.0"/>
       <param name="perching_axis_y" value="1.0"/>

@@ -11,11 +11,16 @@ find_package(catkin REQUIRED COMPONENTS
   roscpp
   nodelet
   vis_utils
+  dynamic_reconfigure
+)
+
+generate_dynamic_reconfigure_options(
+  cfg/Planning.cfg
 )
 
 catkin_package(
   INCLUDE_DIRS ${EIGEN3_INCLUDE_DIR}
-  CATKIN_DEPENDS traj_opt roscpp nodelet
+  CATKIN_DEPENDS traj_opt roscpp nodelet dynamic_reconfigure
   LIBRARIES ${PROJECT_NAME}
   DEPENDS EIGEN3
 )

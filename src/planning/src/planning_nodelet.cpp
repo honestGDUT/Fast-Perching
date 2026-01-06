@@ -10,6 +10,8 @@
 #include <atomic>
 #include <thread>
 #include <vis_utils/vis_utils.hpp>
+#include <dynamic_reconfigure/server.h>
+#include <planning/PlanningConfig.h>
 
 namespace planning {
 
@@ -34,7 +36,7 @@ class Nodelet : public nodelet::Nodelet {
   bool debug_replan_ = false;
 
   double tracking_dur_, tracking_dist_, tolerance_d_;
-  Eigen::Vector3d perching_p_, perching_v_, perching_axis_;
+  Eigen::Vector3d perching_p_, perching_v_, perching_a_, perching_axis_;
   double perching_theta_;
 
   Trajectory traj_poly_;
@@ -44,6 +46,56 @@ class Nodelet : public nodelet::Nodelet {
   bool force_hover_ = true;
 
   int plan_hz_ = 10;
+  
+  std::shared_ptr<dynamic_reconfigure::Server<planning::PlanningConfig>> server_ptr_;
+
+  void dynamic_reconfigure_callback(planning::PlanningConfig& config, uint32_t level) {
+    plan_hz_ = config.plan_hz;
+    
+    // Update TrajOpt params
+    if (trajOptPtr_) {
+      trajOptPtr_->K_ = config.K;
+      trajOptPtr_->vmax_ = config.vmax;
+      trajOptPtr_->amax_ = config.amax;
+      trajOptPtr_->thrust_max_ = config.thrust_max;
+      trajOptPtr_->thrust_min_ = config.thrust_min;
+      trajOptPtr_->omega_max_ = config.omega_max;
+      trajOptPtr_->omega_yaw_max_ = config.omega_yaw_max;
+      
+      trajOptPtr_->robot_l_ = config.robot_l;
+      trajOptPtr_->robot_r_ = config.robot_r;
+      trajOptPtr_->platform_r_ = config.platform_r;
+      trajOptPtr_->v_plus_ = config.v_plus;
+
+      trajOptPtr_->rhoT_ = config.rhoT;
+      trajOptPtr_->rhoP_ = config.rhoP;
+      trajOptPtr_->rhoV_ = config.rhoV;
+      trajOptPtr_->rhoA_ = config.rhoA;
+      trajOptPtr_->rhoVt_ = config.rhoVt;
+      trajOptPtr_->rhoThrust_ = config.rhoThrust;
+      trajOptPtr_->rhoOmega_ = config.rhoOmega;
+      trajOptPtr_->rhoPerchingCollision_ = config.rhoPerchingCollision;
+    }
+
+    // Update Perching params
+    perching_p_.x() = config.perching_px;
+    perching_p_.y() = config.perching_py;
+    perching_p_.z() = config.perching_pz;
+    
+    perching_v_.x() = config.perching_vx;
+    perching_v_.y() = config.perching_vy;
+    perching_v_.z() = config.perching_vz;
+
+    perching_a_.x() = config.perching_ax;
+    perching_a_.y() = config.perching_ay;
+    perching_a_.z() = config.perching_az;
+
+    perching_axis_.x() = config.perching_axis_x;
+    perching_axis_.y() = config.perching_axis_y;
+    perching_axis_.z() = config.perching_axis_z;
+
+    perching_theta_ = config.perching_theta;
+  }
 
   std::atomic_bool triger_received_ = ATOMIC_VAR_INIT(false);
 
@@ -55,12 +107,12 @@ class Nodelet : public nodelet::Nodelet {
   void debug_timer_callback(const ros::TimerEvent& event) {
     if (!triger_received_) {
       return;
-    }
+    } 
     Eigen::MatrixXd iniState;
     iniState.setZero(3, 4);
     bool generate_new_traj_success = false;
     Trajectory traj;
-    Eigen::Vector3d target_p, target_v;
+    Eigen::Vector3d target_p, target_v, target_a;
     Eigen::Quaterniond target_q;
     Eigen::Quaterniond land_q(1, 0, 0, 0);
 
@@ -71,6 +123,7 @@ class Nodelet : public nodelet::Nodelet {
     iniState.col(1) = perching_v_;
     target_p = perching_p_;
     target_v = perching_v_;
+    target_a = perching_a_;
     target_q.x() = 0.0;
     target_q.y() = 0.0;
     target_q.z() = 0.0;
@@ -88,13 +141,14 @@ class Nodelet : public nodelet::Nodelet {
               << iniState << std::endl;
     std::cout << "target_p: " << target_p.transpose() << std::endl;
     std::cout << "target_v: " << target_v.transpose() << std::endl;
+    std::cout << "target_a: " << target_a.transpose() << std::endl;
     std::cout << "land_q: "
               << land_q.w() << ","
               << land_q.x() << ","
               << land_q.y() << ","
               << land_q.z() << "," << std::endl;
 
-    generate_new_traj_success = trajOptPtr_->generate_traj(iniState, target_p, target_v, land_q, 10, traj);
+    generate_new_traj_success = trajOptPtr_->generate_traj(iniState, target_p, target_v, target_a, land_q, 10, traj);
     if (generate_new_traj_success) {
       visPtr_->visualize_traj(traj, "traj");
 
@@ -204,7 +258,8 @@ class Nodelet : public nodelet::Nodelet {
       // Eigen::Vector3d fake_target_v = target_v * (1.0 + 0.5 * sin(1e6 * t));
       // target_p = target_p + fake_target_v * dt;
       // target_v *= 1.0001;
-      target_p = target_p + target_v * dt;
+      target_p = target_p + target_v * dt + 0.5 * target_a * dt * dt;
+      target_v = target_v + target_a * dt;
       msg.pose.pose.position.x = target_p.x();
       msg.pose.pose.position.y = target_p.y();
       msg.pose.pose.position.z = target_p.z();
@@ -227,7 +282,7 @@ class Nodelet : public nodelet::Nodelet {
         iniState.col(3) = traj.getJer(t);
         std::cout << "iniState: \n"
                   << iniState << std::endl;
-        trajOptPtr_->generate_traj(iniState, target_p, target_v, land_q, 10, traj, t);
+        trajOptPtr_->generate_traj(iniState, target_p, target_v, target_a, land_q, 10, traj, t);
         visPtr_->visualize_traj(traj, "traj");
         t = 0;
         std::cout << "max omega: " << max_omega << std::endl;
@@ -251,6 +306,9 @@ class Nodelet : public nodelet::Nodelet {
     nh.getParam("perching_vx", perching_v_.x());
     nh.getParam("perching_vy", perching_v_.y());
     nh.getParam("perching_vz", perching_v_.z());
+    nh.getParam("perching_ax", perching_a_.x());
+    nh.getParam("perching_ay", perching_a_.y());
+    nh.getParam("perching_az", perching_a_.z());
     nh.getParam("perching_axis_x", perching_axis_.x());
     nh.getParam("perching_axis_y", perching_axis_.y());
     nh.getParam("perching_axis_z", perching_axis_.z());
@@ -262,6 +320,13 @@ class Nodelet : public nodelet::Nodelet {
     plan_timer_ = nh.createTimer(ros::Duration(1.0 / plan_hz_), &Nodelet::debug_timer_callback, this);
 
     triger_sub_ = nh.subscribe<geometry_msgs::PoseStamped>("triger", 10, &Nodelet::triger_callback, this, ros::TransportHints().tcpNoDelay());
+    
+    // Dynamic Reconfigure Server
+    server_ptr_ = std::make_shared<dynamic_reconfigure::Server<planning::PlanningConfig>>(nh);
+    dynamic_reconfigure::Server<planning::PlanningConfig>::CallbackType f;
+    f = boost::bind(&Nodelet::dynamic_reconfigure_callback, this, _1, _2);
+    server_ptr_->setCallback(f);
+
     ROS_WARN("Planning node initialized!");
   }
 

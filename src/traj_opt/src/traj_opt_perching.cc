@@ -4,7 +4,7 @@
 
 namespace traj_opt {
 
-static Eigen::Vector3d car_p_, car_v_;
+static Eigen::Vector3d car_p_, car_v_, car_a_;
 static Eigen::Vector3d tail_q_v_;
 static Eigen::Vector3d g_(0, 0, -9.8);
 static Eigen::Vector3d land_v_;
@@ -133,11 +133,13 @@ static inline double objectiveFunc(void* ptrObj,
   Eigen::Map<Eigen::Vector2d> grad_vt(grad + obj.dim_t_ + 3 * obj.dim_p_ + 1);
 
   double dT = expC2(t);
+  double T = obj.N_ * dT;
+  land_v_ = (car_v_ + car_a_ * T) - tail_q_v_ * obj.v_plus_;
   Eigen::Vector3d tailV, grad_tailV;
   forwardTailV(vt, tailV);
 
   Eigen::MatrixXd tailS(3, 4);
-  tailS.col(0) = car_p_ + car_v_ * obj.N_ * dT + tail_q_v_ * obj.robot_l_;
+  tailS.col(0) = car_p_ + car_v_ * T + 0.5 * car_a_ * T * T + tail_q_v_ * obj.robot_l_;
   tailS.col(1) = tailV;
   tailS.col(2) = forward_thrust(tail_f) * tail_q_v_ + g_;
   tailS.col(3).setZero();
@@ -164,7 +166,8 @@ static inline double objectiveFunc(void* ptrObj,
   tictoc_innerloop_ += (toc - tic).count();
   // std::cout << "cost of penalty: " << cost - cost_with_only_energy << std::endl;
 
-  obj.mincoOpt_.gdT += obj.mincoOpt_.gdTail.col(0).dot(obj.N_ * car_v_);
+  obj.mincoOpt_.gdT += obj.mincoOpt_.gdTail.col(0).dot(obj.N_ * (car_v_ + car_a_ * T));
+  obj.mincoOpt_.gdT += obj.mincoOpt_.gdTail.col(1).dot(obj.N_ * car_a_);
   grad_tailV = obj.mincoOpt_.gdTail.col(1);
   double grad_thrust = obj.mincoOpt_.gdTail.col(2).dot(tail_q_v_);
   addLayerThrust(tail_f, grad_thrust, grad_f);
@@ -294,6 +297,7 @@ static double getMaxOmega(Trajectory& traj) {
 bool TrajOpt::generate_traj(const Eigen::MatrixXd& iniState,
                             const Eigen::Vector3d& car_p,
                             const Eigen::Vector3d& car_v,
+                            const Eigen::Vector3d& car_a,
                             const Eigen::Quaterniond& land_q,
                             const int& N,
                             Trajectory& traj,
@@ -308,6 +312,7 @@ bool TrajOpt::generate_traj(const Eigen::MatrixXd& iniState,
   Eigen::Map<Eigen::Vector2d> vt(x_ + dim_t_ + 3 * dim_p_ + 1);
   car_p_ = car_p;
   car_v_ = car_v;
+  car_a_ = car_a;
   // std::cout << "land_q: "
   //           << land_q.w() << ","
   //           << land_q.x() << ","
@@ -360,7 +365,8 @@ bool TrajOpt::generate_traj(const Eigen::MatrixXd& iniState,
     double max_omega = 0;
     do {
       T_bvp += 1.0;
-      bvp_f.col(0) = car_p_ + car_v_ * T_bvp;
+      bvp_f.col(0) = car_p_ + car_v_ * T_bvp + 0.5 * car_a_ * T_bvp * T_bvp + tail_q_v_ * robot_l_;
+      bvp_f.col(1) = (car_v_ + car_a_ * T_bvp) - tail_q_v_ * v_plus_;
       bvp(T_bvp, bvp_i, bvp_f, coeffMat);
       std::vector<double> durs{T_bvp};
       std::vector<CoefficientMat> coeffs{coeffMat};
@@ -421,10 +427,11 @@ bool TrajOpt::generate_traj(const Eigen::MatrixXd& iniState,
   }
   double dT = expC2(t);
   double T = N_ * dT;
+  land_v_ = (car_v_ + car_a_ * T) - tail_q_v_ * v_plus_;
   Eigen::Vector3d tailV;
   forwardTailV(vt, tailV);
   Eigen::MatrixXd tailS(3, 4);
-  tailS.col(0) = car_p_ + car_v_ * T + tail_q_v_ * robot_l_;
+  tailS.col(0) = car_p_ + car_v_ * T + 0.5 * car_a_ * T * T + tail_q_v_ * robot_l_;
   tailS.col(1) = tailV;
   tailS.col(2) = forward_thrust(tail_f) * tail_q_v_ + g_;
   tailS.col(3).setZero();
@@ -520,7 +527,7 @@ void TrajOpt::addTimeIntPenalty(double& cost) {
       }
 
       double dur2now = (i + alpha) * mincoOpt_.t(1);
-      Eigen::Vector3d car_p = car_p_ + car_v_ * dur2now;
+      Eigen::Vector3d car_p = car_p_ + car_v_ * dur2now + 0.5 * car_a_ * dur2now * dur2now;
       if (grad_cost_perching_collision(pos, acc, car_p,
                                        grad_tmp, grad_tmp2, grad_tmp3,
                                        cost_tmp)) {
@@ -528,7 +535,7 @@ void TrajOpt::addTimeIntPenalty(double& cost) {
         grad_a += grad_tmp2;
         cost_inner += cost_tmp;
       }
-      double grad_car_t = grad_tmp3.dot(car_v_);
+      double grad_car_t = grad_tmp3.dot(car_v_ + car_a_ * dur2now);
 
       gradViola_c = beta0 * grad_p.transpose();
       gradViola_t = grad_p.transpose() * vel;
