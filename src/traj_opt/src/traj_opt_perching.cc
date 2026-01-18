@@ -899,6 +899,12 @@ bool TrajOpt::generate_traj(const Eigen::MatrixXd& iniState,
       Trajectory traj(durs, coeffs);
       max_omega = getMaxOmega(traj);
     } while (max_omega > 1.5 * omega_max_);
+
+    std::vector<double> bvp_durs{T_bvp};
+    std::vector<CoefficientMat> bvp_coeffs{coeffMat};
+    Trajectory bvp_traj(bvp_durs, bvp_coeffs);
+    visPtr_->visualize_traj(bvp_traj, "bvp_traj");
+    ROS_INFO_STREAM("Published BVP traj to " << nh_.resolveName("bvp_traj"));
     Eigen::VectorXd tt(8);
     tt(7) = 1.0;
     for (int i = 1; i < N_; ++i) {

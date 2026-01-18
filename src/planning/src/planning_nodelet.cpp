@@ -272,8 +272,15 @@ class Nodelet : public nodelet::Nodelet {
     typename DynServer::CallbackType cb = [this](DynCfg& config, uint32_t /*level*/) {
       // Update planning-side perching target
       perching_p_.x() = config.perching_px;
+      perching_p_.y() = config.perching_py;
       perching_p_.z() = config.perching_pz;
       perching_v_.x() = config.perching_vx;
+      perching_v_.y() = config.perching_vy;
+      perching_v_.z() = config.perching_vz;
+      perching_axis_.x() = config.perching_axis_x;
+      perching_axis_.y() = config.perching_axis_y;
+      perching_axis_.z() = config.perching_axis_z;
+      perching_theta_ = config.perching_theta;
 
       // Update TrajOpt params (thread-safe setters)
       if (trajOptPtr_) {
