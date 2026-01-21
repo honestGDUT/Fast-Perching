@@ -4,6 +4,7 @@
 #include <ros/package.h>
 #include <ros/ros.h>
 #include <std_msgs/Empty.h>
+#include <quadrotor_msgs/PolynomialTrajectory.h>
 #include <traj_opt/traj_opt.h>
 
 #include <eigen3/Eigen/Core>
@@ -44,6 +45,9 @@ class Nodelet : public nodelet::Nodelet {
   double tracking_dur_, tracking_dist_, tolerance_d_;
   Eigen::Vector3d perching_p_, perching_v_, perching_axis_;
   double perching_theta_;
+  
+  // Initial state for replanning debug
+  Eigen::Vector3d init_p_;
 
   Trajectory traj_poly_;
   ros::Time replan_stamp_;
@@ -54,6 +58,38 @@ class Nodelet : public nodelet::Nodelet {
   int plan_hz_ = 10;
 
   std::atomic_bool triger_received_ = ATOMIC_VAR_INIT(false);
+
+    // Position command publishing (similar to traj_server)
+  ros::Publisher traj_pub_;
+
+ quadrotor_msgs::PolynomialTrajectory traj2msg(Trajectory traj){
+    static int count=0;
+    quadrotor_msgs::PolynomialTrajectory traj_msg;
+    traj_msg.header.seq = count;
+    traj_msg.header.stamp = ros::Time::now();
+    //traj_msg.header.frame_id = config.odomFrame;
+    traj_msg.trajectory_id = count;
+    traj_msg.action = quadrotor_msgs::PolynomialTrajectory::ACTION_ADD;
+    traj_msg.num_order = traj[0].getOrder(); // the order of polynomial
+    traj_msg.num_segment = traj.getPieceNum();
+    traj_msg.start_yaw = 0;
+    traj_msg.final_yaw = 0;
+    for(unsigned int i=0; i<traj_msg.num_segment; i++)
+    {
+        for (unsigned int j = 0; j <= traj[i].getOrder(); j++)
+        {
+          CoefficientMat coemat = traj[i].normalizePosCoeffMat();
+          traj_msg.coef_x.push_back(coemat(0,j));
+          traj_msg.coef_y.push_back(coemat(1,j));
+          traj_msg.coef_z.push_back(coemat(2,j));
+        }
+        traj_msg.time.push_back(traj[i].getDuration());
+        traj_msg.order.push_back(traj[i].getOrder());
+    }
+    traj_msg.mag_coeff = 1;
+    count++;
+    return traj_msg;
+  }
 
   void triger_callback(const geometry_msgs::PoseStampedConstPtr& msgPtr) {
     goal_ << msgPtr->pose.position.x, msgPtr->pose.position.y, 1.0;
@@ -73,9 +109,7 @@ class Nodelet : public nodelet::Nodelet {
     Eigen::Quaterniond land_q(1, 0, 0, 0);
 
     iniState.setZero();
-    iniState.col(0).x() = 0.0;
-    iniState.col(0).y() = 0.0;
-    iniState.col(0).z() = 7.0;
+    iniState.col(0) = init_p_;
     iniState.col(1) = perching_v_;
     target_p = perching_p_;
     target_v = perching_v_;
@@ -109,6 +143,14 @@ class Nodelet : public nodelet::Nodelet {
       Eigen::Vector3d tail_pos = traj.getPos(traj.getTotalDuration());
       Eigen::Vector3d tail_vel = traj.getVel(traj.getTotalDuration());
       visPtr_->visualize_arrow(tail_pos, tail_pos + 0.5 * tail_vel, "tail_vel");
+
+      // publish generated trajectory as PolynomialTrajectory
+      if (traj_pub_) {
+        std::cout << "Publishing  trajectory msg" << std::endl;
+        quadrotor_msgs::PolynomialTrajectory traj_msg;
+        traj_msg = traj2msg(traj);
+        traj_pub_.publish(traj_msg);
+      }
     }
     if (!generate_new_traj_success) {
       triger_received_ = false;
@@ -237,13 +279,21 @@ class Nodelet : public nodelet::Nodelet {
                   << iniState << std::endl;
         trajOptPtr_->generate_traj(iniState, target_p, target_v, land_q, 10, traj, t);
         visPtr_->visualize_traj(traj, "traj");
+
+        quadrotor_msgs::PolynomialTrajectory traj_msg;
+        traj_msg = traj2msg(traj);
+        traj_pub_.publish(traj_msg);        
+
         t = 0;
         std::cout << "max omega: " << max_omega << std::endl;
       }
     }
     std::cout << "tailV: " << traj.getVel(traj.getTotalDuration()).transpose() << std::endl;
     std::cout << "max thrust: " << traj.getMaxThrust() << std::endl;
+    std::cout << "max Vel: " << traj.getMaxVelRate() << std::endl;
+    std::cout << "max Acc: " << traj.getMaxAccRate() << std::endl;
     std::cout << "max omega: " << max_omega << std::endl;
+    std::cout << "highest posx, posy, posz: " << traj.getHighestPos().transpose() << std::endl;
 
     triger_received_ = false;
   }
@@ -263,24 +313,69 @@ class Nodelet : public nodelet::Nodelet {
     nh.getParam("perching_axis_y", perching_axis_.y());
     nh.getParam("perching_axis_z", perching_axis_.z());
     nh.getParam("perching_theta", perching_theta_);
+    
+    // Initial State defaults
+    nh.param("init_x", init_p_.x(), 0.0);
+    nh.param("init_y", init_p_.y(), 0.0);
+    nh.param("init_z", init_p_.z(), 3.0);
 
     visPtr_ = std::make_shared<vis_utils::VisUtils>(nh);
     trajOptPtr_ = std::make_shared<traj_opt::TrajOpt>(nh);
 
     // dynamic reconfigure (runtime tuning)
     dyn_server_ = std::make_shared<DynServer>(nh);
-    typename DynServer::CallbackType cb = [this](DynCfg& config, uint32_t /*level*/) {
-      // Update planning-side perching target
+    typename DynServer::CallbackType cb = [this, nh](DynCfg& config, uint32_t /*level*/) mutable {
+      // Perching target
       perching_p_.x() = config.perching_px;
+      perching_p_.y() = config.perching_py;
       perching_p_.z() = config.perching_pz;
       perching_v_.x() = config.perching_vx;
+      perching_v_.y() = config.perching_vy;
+      perching_v_.z() = config.perching_vz;
+      perching_axis_.x() = config.perching_axis_x;
+      perching_axis_.y() = config.perching_axis_y;
+      perching_axis_.z() = config.perching_axis_z;
+      perching_theta_ = config.perching_theta;
+      
+      // Update initial state from dynamic reconfigure
+      init_p_.x() = config.init_x;
+      init_p_.y() = config.init_y;
+      init_p_.z() = config.init_z;
 
-      // Update TrajOpt perception params
+      // Debug
+      debug_replan_ = config.replan;
+
       if (trajOptPtr_) {
+        // Optimization Weights
+        trajOptPtr_->updateOptimizationWeights(config.rhoT, config.rhoP, config.rhoV, config.rhoA,
+                                              config.rhoVt, config.rhoThrust, config.rhoOmega,
+                                              config.rhoPerchingCollision);
+        
+        // Physical Params
+        trajOptPtr_->updatePhysicalParams(config.K, config.vmax, config.amax, config.thrust_max, config.thrust_min, config.omega_max, config.omega_yaw_max);
+
+        // Perception Params
         trajOptPtr_->setUsePerception(config.use_perception);
         trajOptPtr_->updatePerceptionParams(config.rhoPerception,
                                             config.perception_dmin,
                                             config.perception_dmax);
+        
+        // Camera Params
+        Eigen::AngleAxisd Rx(config.R_bc_roll, Eigen::Vector3d::UnitX());
+        Eigen::AngleAxisd Ry(config.R_bc_pitch, Eigen::Vector3d::UnitY());
+        Eigen::AngleAxisd Rz(config.R_bc_yaw, Eigen::Vector3d::UnitZ());
+        Eigen::Quaterniond q_bc(Rz * Ry * Rx);
+        Eigen::Vector3d t_bc(config.t_bc_x, config.t_bc_y, config.t_bc_z);
+        trajOptPtr_->updateCameraParams(config.cam_fx, config.cam_fy, config.cam_cx, config.cam_cy,
+                                        q_bc, t_bc);
+                                        
+        // Viz Params
+        trajOptPtr_->updateVizParams(config.vis_perception, config.vis_perception_every_n, config.vis_perception_prefix);
+        
+        // TrajOpt Debug
+        trajOptPtr_->setPauseDebug(config.pause_debug);
+
+        traj_pub_ = nh.advertise<quadrotor_msgs::PolynomialTrajectory>("trajectory", 50);
       }
     };
     dyn_server_->setCallback(cb);

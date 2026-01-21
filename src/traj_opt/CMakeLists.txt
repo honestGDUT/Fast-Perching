@@ -9,6 +9,7 @@ find_package(Eigen3 REQUIRED)
 find_package(catkin REQUIRED COMPONENTS
   roscpp
   vis_utils
+  quadrotor_msgs
 )
 
 catkin_package(
@@ -28,6 +29,13 @@ add_library(${PROJECT_NAME}
   src/${PROJECT_NAME}_perching.cc
 )
 
+add_executable(traj_server src/traj_server.cpp)
+
 target_link_libraries(${PROJECT_NAME}
   ${catkin_LIBRARIES}
+)
+
+target_link_libraries(traj_server
+  ${catkin_LIBRARIES}
+  ${PROJECT_NAME}
 )

@@ -129,6 +129,54 @@ class TrajOpt {
     perception_dmax_ = perception_dmax;
   }
 
+  void updateOptimizationWeights(double rhoT, double rhoP, double rhoV, double rhoA,
+                                 double rhoVt, double rhoThrust, double rhoOmega,
+                                 double rhoPerchingCollision) {
+    // These are read by LBFGS callback which runs in a different thread if optimize() is called async, 
+    // but typically optimize() blocks. 
+    // If we want to support dynamic reconfigure while it is running, we should use atomic or mutex.
+    // Given the structure, we'll just update them. Ideally optimization loop should check a flag or lock.
+    rhoT_ = rhoT;
+    rhoP_ = rhoP;
+    rhoV_ = rhoV;
+    rhoA_ = rhoA;
+    rhoVt_ = rhoVt;
+    rhoThrust_ = rhoThrust;
+    rhoOmega_ = rhoOmega;
+    rhoPerchingCollision_ = rhoPerchingCollision; // FIX: typo in original code was rhoPerchingCollision_ = rhoPerchingCollision_
+  }
+
+  void updatePhysicalParams(int K, double vmax, double amax, double thrust_max, double thrust_min, double omega_max, double omega_yaw_max) {
+      K_ = K;
+      vmax_ = vmax;
+      amax_ = amax;
+      thrust_max_ = thrust_max;
+      thrust_min_ = thrust_min;
+      omega_max_ = omega_max;
+      omega_yaw_max_ = omega_yaw_max;
+  }
+
+  void updateCameraParams(double fx, double fy, double cx, double cy,
+                          const Eigen::Quaterniond& q_bc, const Eigen::Vector3d& t_bc) {
+    std::lock_guard<std::mutex> lk(tuning_mtx_);
+    cam_fx_ = fx;
+    cam_fy_ = fy;
+    cam_cx_ = cx;
+    cam_cy_ = cy;
+    q_bc_ = q_bc;
+    t_bc_ = t_bc;
+  }
+
+  void updateVizParams(bool vis, int every_n, const std::string& prefix) {
+      vis_perception_ = vis;
+      vis_perception_every_n_ = every_n;
+      vis_perception_prefix_ = prefix;
+  }
+  
+  void setPauseDebug(bool pause) {
+      pause_debug_ = pause;
+  }
+
   void setUsePerception(const bool use_perception) {
     std::lock_guard<std::mutex> lk(tuning_mtx_);
     use_perception_ = use_perception;

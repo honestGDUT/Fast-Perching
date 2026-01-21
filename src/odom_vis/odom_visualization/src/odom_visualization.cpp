@@ -538,6 +538,10 @@ int main(int argc, char** argv) {
   n.param("covariance_velocity", cov_vel, false);
   n.param("covariance_color", cov_color, false);
 
+  n.param("max_dis", max_dis_, 4.0);
+  n.param("fov_x_gain", x_max_dis_gain_, 0.64);
+  n.param("fov_y_gain", y_max_dis_gain_, 0.82);
+
   // NOTE fov parameters
   std::string fov_topic = "fov_visual";
   n.param("fov_topic", fov_topic, fov_topic);

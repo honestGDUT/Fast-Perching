@@ -20,6 +20,9 @@
       <param name="fov_offset_roll" value="0.0"/>
       <param name="fov_offset_pitch" value="1.57079632679"/>
       <param name="fov_offset_yaw" value="0.0"/>
+      <!-- FOV gains: y=tan(HFOV/2), x=tan(VFOV/2). For 90deg HFOV (4:3), y=1.0, x=0.75 -->
+      <param name="fov_y_gain" value="1.0"/>
+      <param name="fov_x_gain" value="0.75"/>
       <!-- Publish on a different topic so RViz can show both -->
       <param name="fov_topic" value="down_fov_visual"/>
       <!-- Prevent TF_REPEATED_DATA: only one instance should publish TF frames -->
@@ -48,10 +51,10 @@
       <param name="plan_hz" value="5"/>
 
       <param name="K" value="16"/>
-      <param name="vmax" value="6.0"/>
-      <param name="amax" value="6.0"/>
+      <param name="vmax" value="3.0"/>
+      <param name="amax" value="3.0"/>
 
-      <param name="thrust_max" value="17.0"/>
+      <param name="thrust_max" value="15.0"/>
       <param name="thrust_min" value="5.0"/>
       <param name="omega_max" value="3.0"/>
       <param name="omega_yaw_max" value="0.5"/>
@@ -61,7 +64,7 @@
       <param name="platform_r" value="1.0"/>
       <param name="v_plus" value="0.3"/>
 
-      <param name="rhoT" value="100000.0"/>
+      <param name="rhoT" value="10000.0"/>
       <param name="rhoP" value="10000000.0"/>
       <param name="rhoV" value="1000.0"/>
       <param name="rhoA" value="1000.0"/>
@@ -85,10 +88,10 @@
       <param name="rhoPerception" value="0.012"/>
       <!-- distance gating window [dmin, dmax] in meters -->
       <param name="perception_dmin" value="0.1"/>
-      <param name="perception_dmax" value="8.0"/>
+      <param name="perception_dmax" value="4.0"/>
       <!-- camera intrinsics (defaults aligned with odom_visualization uv_norm bounds) -->
-      <param name="cam_fx" value="390.2439024390244"/>
-      <param name="cam_fy" value="375.0"/>
+      <param name="cam_fx" value="320.0"/>
+      <param name="cam_fy" value="320.0"/>
       <param name="cam_cx" value="320.0"/>
       <param name="cam_cy" value="240.0"/>
       <!-- body->camera extrinsics (RPY rad + translation in body frame) -->
@@ -103,12 +106,16 @@
       <param name="vis_perception_every_n" value="10"/>
       <param name="vis_perception_prefix" value="perception"/>
 
-      <param name="perching_px" value="3.0"/>
+      <param name="init_x" value="0.0"/>
+      <param name="init_y" value="0.0"/>
+      <param name="init_z" value="3.0"/>
+
+      <param name="perching_px" value="5.5"/>
       <param name="perching_py" value="0.0"/>
       <!-- <param name="perching_pz" value="1.0"/> -->
       <!-- <param name="perching_pz" value="1.5"/> -->
-      <param name="perching_pz" value="6.0"/>
-      <param name="perching_vx" value="2.0"/>
+      <param name="perching_pz" value="1.85"/>
+      <param name="perching_vx" value="0.0"/>
       <param name="perching_vy" value="0.0"/>
       <param name="perching_vz" value="0.0"/>
 
@@ -126,6 +133,12 @@
       <param name="pause_debug" value="false"/>
 
     </node>
+</group>
+    <node pkg="traj_opt" type="traj_server" name="traj_server" output="screen">
+      <remap from="~odom" to="/iris_0/mavros/local_position/odom" />
+      <remap from="~odometry" to="/iris_0/mavros/local_position/odom" />
+      <remap from="~trajectory" to="trajectory"/>
+    </node>
 
-  </group>
+
 </launch>

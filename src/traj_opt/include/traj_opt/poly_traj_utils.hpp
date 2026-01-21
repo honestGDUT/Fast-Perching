@@ -302,6 +302,35 @@ class Piece {
       return RootFinder::countRoots(coeff, 0.0, 1.0) == 0;
     }
   }
+
+  inline Eigen::Vector3d getHighestPos() const {
+    CoefficientMat nPosCoeffsMat = normalizePosCoeffMat();
+    Eigen::VectorXd zCoeff = nPosCoeffsMat.row(2).transpose();
+    int N = zCoeff.size();
+    Eigen::VectorXd dzCoeff(N - 1);
+    for (int i = 0; i < N - 1; i++) {
+      dzCoeff(i) = zCoeff(i) * (N - 1 - i);
+    }
+
+    std::set<double> candidates = RootFinder::solvePolynomial(dzCoeff, 0.0, 1.0,
+                                                              FLT_EPSILON / duration);
+    candidates.insert(0.0);
+    candidates.insert(1.0);
+    double maxZ = -INFINITY;
+    Eigen::Vector3d maxPos = Eigen::Vector3d::Zero();
+    for (std::set<double>::const_iterator it = candidates.begin();
+         it != candidates.end();
+         it++) {
+      if (0.0 <= *it && 1.0 >= *it) {
+        Eigen::Vector3d pos = getPos((*it) * duration);
+        if (pos.z() > maxZ) {
+          maxZ = pos.z();
+          maxPos = pos;
+        }
+      }
+    }
+    return maxPos;
+  }
 };
 
 class Trajectory {
@@ -513,5 +542,19 @@ class Trajectory {
       feasible = feasible && pieces[i].checkMaxAccRate(maxAccRate);
     }
     return feasible;
+  }
+
+  inline Eigen::Vector3d getHighestPos() const {
+    int N = getPieceNum();
+    double maxZ = -INFINITY;
+    Eigen::Vector3d maxPos = Eigen::Vector3d::Zero();
+    for (int i = 0; i < N; i++) {
+      Eigen::Vector3d pos = pieces[i].getHighestPos();
+      if (pos.z() > maxZ) {
+        maxZ = pos.z();
+        maxPos = pos;
+      }
+    }
+    return maxPos;
   }
 };

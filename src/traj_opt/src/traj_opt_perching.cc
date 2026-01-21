@@ -463,6 +463,14 @@ bool TrajOpt::generate_traj(const Eigen::MatrixXd& iniState,
       Trajectory traj(durs, coeffs);
       max_omega = getMaxOmega(traj);
     } while (max_omega > 1.5 * omega_max_);
+
+    {
+      std::vector<double> durs{T_bvp};
+      std::vector<CoefficientMat> coeffs{coeffMat};
+      Trajectory traj(durs, coeffs);
+      visPtr_->visualize_traj(traj, "bvp_traj");
+    }
+
     Eigen::VectorXd tt(8);
     tt(7) = 1.0;
     for (int i = 1; i < N_; ++i) {
@@ -986,43 +994,58 @@ bool TrajOpt::grad_cost_perception(const Eigen::Vector3d& pos,
   double x = Q_c.x();
   const double y = Q_c.y();
   const double z = Q_c.z();
-  // If the target is behind the camera, we still want a gradient to push it into the front half-space.
-  // So we clamp x to a small positive value to avoid projection singularity.
-  const bool behind_cam = (x <= 1e-3);
-  if (behind_cam) {
-    x = 1e-3;
+  
+  // FIX: Linearized penalty model for x < 0.2m (avoid 1/x^2 explosion/singularity)
+  double lin_thr = 0.2;
+  double inv_x2, d_inv_x2_dx;
+  double x_for_debug = x;
+
+  if (x >= lin_thr) {
+    double x2 = x * x;
+    inv_x2 = 1.0 / x2;
+    d_inv_x2_dx = -2.0 / (x2 * x);
+  } else {
+    // F(x) = 1/x^2 -> F'(x) = -2/x^3
+    double d = lin_thr;
+    double d2 = d * d;
+    double d3 = d2 * d;
+    double val_d = 1.0 / d2;
+    double der_d = -2.0 / d3;
+    // Linear continuation: val = val_d + der_d * (x - d)
+    inv_x2 = val_d + der_d * (x - d);
+    d_inv_x2_dx = der_d;
+    x_for_debug = std::max(x, 1e-3);
   }
 
-  // (31) image center as origin: [u_c, v_c]^T = [fx * y/x, fy * z/x]
-  const double u_c = cam_fx_ * (y / x);
-  const double v_c = cam_fy_ * (z / x);
-  const double Fp = u_c * u_c + v_c * v_c;
+  const double fx_y = cam_fx_ * y;
+  const double fy_z = cam_fy_ * z;
+  const double num_sq = fx_y * fx_y + fy_z * fy_z;
+  
+  // Fp = (u^2 + v^2) = ( (fx*y)^2 + (fy*z)^2 ) * inv_x2
+  const double Fp = num_sq * inv_x2;
 
-  if (!finite3(Q_c) || !std::isfinite(x) || !std::isfinite(u_c) || !std::isfinite(v_c) || !std::isfinite(Fp)) {
+  // For debug checks only
+  const double u_c = fx_y / x_for_debug;
+  const double v_c = fy_z / x_for_debug;
+
+  if (!finite3(Q_c) || !std::isfinite(inv_x2) || !std::isfinite(Fp)) {
     dbgPrintOncePerSecPerception("nonfinite-projection", pos, acc, car_p, d2, gate, Fp, Q_c, u_c, v_c, thrust_f.norm());
     return false;
   }
 
-  // Jp = gate * Fp (paper has extra integer variable; we implement continuous soft cost)
+  // Jp = gate * Fp 
   cost = rhoPerception * gate * Fp;
-  // ROS_INFO("perception cost: gate=%.6f, Fp=%.6f, total=%.6f", gate, Fp, cost);
   if (!std::isfinite(cost)) {
     dbgPrintOncePerSecPerception("nonfinite-cost", pos, acc, car_p, d2, gate, Fp, Q_c, u_c, v_c, thrust_f.norm());
     return false;
   }
 
   // Gradients
-  // dFp/du = 2*u, dFp/dv = 2*v
-  const double dFp_du = 2.0 * u_c;
-  const double dFp_dv = 2.0 * v_c;
-
-  // du/d(x,y,z)
-  // u = fx * (y/x)
-  // v = fy * (z/x)
+  // Fp = N * I(x) where N = num_sq, I(x) = inv_x2
   Eigen::Vector3d dFp_dQc;
-  dFp_dQc.x() = dFp_du * cam_fx_ * (-y / (x * x)) + dFp_dv * cam_fy_ * (-z / (x * x));
-  dFp_dQc.y() = dFp_du * cam_fx_ * (1.0 / x);
-  dFp_dQc.z() = dFp_dv * cam_fy_ * (1.0 / x);
+  dFp_dQc.x() = num_sq * d_inv_x2_dx;
+  dFp_dQc.y() = 2.0 * cam_fx_ * cam_fx_ * y * inv_x2;
+  dFp_dQc.z() = 2.0 * cam_fy_ * cam_fy_ * z * inv_x2;
 
   // dg/d(d2): gate = Le_min * Le_max
   // dLe_min/d(d2) = gmin * dFdmin/d(d2) = gmin * 1
@@ -1054,18 +1077,68 @@ bool TrajOpt::grad_cost_perception(const Eigen::Vector3d& pos,
   // We compute dFp/dzb, then backprop to acceleration via zb = normalize(thrust_f).
   // 1) dFp/dQb = dFp_dQb (computed above)
   // 2) Qb = R_wb^T * (o_w - p_w)
-  //    => dQb = (dR_wb^T) * s, where s = (o_w - p_w)
-  // For our simplified yaw-fixed construction, we approximate only the dependence through zb
-  // by treating xb,yb as locally constant.
-  // Then R_wb^T * s has components: [ xb·s, yb·s, zb·s ]. Only the third depends on zb.
+  //    => dQb/dzb is non-trivial because R_wb depends on zb
+  
   const Eigen::Vector3d s_w = (o_w - p_w);
-  // dQb/dzb ≈ [0, 0, s_w]^T
-  // so dFp/dzb ≈ dFp/dQb_z * s_w
-  const double dFp_dQb_z = dFp_dQb.z();
-  Eigen::Vector3d dFp_dzb = dFp_dQb_z * s_w;
+  
+  // Partial derivatives of Fp w.r.t components of Qb
+  const double C1 = dFp_dQb.x();
+  const double C2 = dFp_dQb.y();
+  const double C3 = dFp_dQb.z();
+
+  // 1. Term from Q_b.z = zb.s => grad = C3 * s
+  Eigen::Vector3d dFp_dzb = C3 * s_w;
+
+  // 2. Term from Q_b.y and Q_b.x (dependent on yb and xb which depend on zb)
+  // Logic matches forward pass construction of yb and xb.
+  Eigen::Vector3d ex = Eigen::Vector3d::UnitX();
+  Eigen::Vector3d v0 = zb.cross(ex);
+  double n0 = v0.norm();
+
+  // If zb aligns with X, forward pass switches to UnitY (lines 965-970)
+  if (n0 < 1e-4) {
+      ex = Eigen::Vector3d::UnitY();
+      v0 = zb.cross(ex);
+      n0 = v0.norm();
+  }
+
+  // If still singular, we can't do much (shouldn't happen for UnitX then UnitY unless zb is 0)
+  if (n0 > 1e-4) {
+    Eigen::Vector3d yb_curr = v0 / n0; // Recompute yb locally to be sure
+    Eigen::Matrix3d Py = Eigen::Matrix3d::Identity() - yb_curr * yb_curr.transpose();
+    
+    // Sex * u = ex x u. 
+    // dl/d(yb) = C2. s.d(yb) = (Sex * Py * s)^T dzb / n0
+    // => grad = Sex * Py * s / n0
+    Eigen::Vector3d Sex_Py_s = ex.cross(Py * s_w);
+    Eigen::Vector3d grad_from_y = (C2 / n0) * Sex_Py_s;
+
+    // 3. Term from Q_b.x = xb.s
+    // xb = yb x zb
+    // s.d(xb) = s.(yb x dzb - zb x dyb) = (s x yb).dzb - (s x zb).dyb
+    // Part A: (s x yb) . dzb
+    Eigen::Vector3d grad_x_A = s_w.cross(yb_curr);
+    
+    // Part B: -(s x zb).dyb = -w.dyb
+    // -w.dyb = -w^T * Py * (-Sex) * dzb / n0 = (Sex * Py * w)^T dzb / n0
+    // But we verified derivation: grad = -1/n0 * Sex * Py * w
+    Eigen::Vector3d w = s_w.cross(zb);
+    Eigen::Vector3d Sex_Py_w = ex.cross(Py * w);
+    Eigen::Vector3d grad_x_B = -(1.0 / n0) * Sex_Py_w;
+
+    Eigen::Vector3d grad_from_x = C1 * (grad_x_A + grad_x_B);
+
+    if (grad_from_y.allFinite() && grad_from_x.allFinite()) {
+      dFp_dzb += grad_from_y + grad_from_x;
+    }
+  }
 
   // Also gate depends on distance only, so no attitude term from gate in this simplified model.
   Eigen::Vector3d dJ_dzb = rho * gate * dFp_dzb;
+
+  if (!dJ_dzb.allFinite()) {
+    dJ_dzb.setZero();
+  }
 
   // Backprop: zb = normalize(thrust_f), thrust_f = acc - g
   // dJ/dacc = (d zb / d thrust_f)^T * dJ/dzb
