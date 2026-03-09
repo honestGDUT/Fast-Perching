@@ -1,0 +1,13 @@
+<launch>
+    <!-- Arguments for topics -->
+    <arg name="camera_topic" default="/iris_0/front_camera/image_raw" />
+    <arg name="camera_info_topic" default="/iris_0/front_camera/camera_info" />
+    <arg name="odom_topic" default="/iris_0/mavros/local_position/odom" />
+
+    <!-- Launch the KCF Tracker Node -->
+    <node pkg="perception_kcf" type="tracker_node.py" name="kcf_tracker_node" output="screen">
+        <param name="camera_topic" value="$(arg camera_topic)" />
+        <param name="camera_info_topic" value="$(arg camera_info_topic)" />
+        <param name="odom_topic" value="$(arg odom_topic)" />
+    </node>
+</launch>

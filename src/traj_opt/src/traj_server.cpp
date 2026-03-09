@@ -6,6 +6,8 @@
 #include <tf/tf.h>
 #include <tf/transform_datatypes.h>
 #include <nav_msgs/Odometry.h>
+#include <mavros_msgs/CommandLong.h>
+#include <mavros_msgs/CommandBool.h> 
 #include <quadrotor_msgs/PolynomialTrajectory.h>
 #include <quadrotor_msgs/PositionCommand.h>
 #include <geometry_msgs/PoseStamped.h>
@@ -86,6 +88,10 @@ private:
     ros::Publisher _cmd_pub;
     // visualization publishers removed
 
+    ros::ServiceClient command_client; // 用来发送长指令
+    ros::ServiceClient arming_client;
+    bool disarm_triggered = false;
+
     // configuration for trajectory
     int _n_segment = 0;
     int _traj_id = 0;
@@ -102,7 +108,7 @@ private:
     double _start_yaw = 0.0, _final_yaw = 0.0;
     // state of the server
     //enum ServerState{INIT, TRAJ, HOVER} state = INIT;
-    enum ServerState{INIT = 0, TRAJ, HOVER} state = INIT;;
+    enum ServerState{INIT = 0, TRAJ, HOVER, LAND} state = INIT;;
     nav_msgs::Odometry _odom;
     quadrotor_msgs::PositionCommand _cmd;
     // visualization message holders removed
@@ -119,6 +125,11 @@ public:
     {   
         _odom_sub = 
             handle.subscribe("/iris_0/mavros/local_position/odom", 50, &TrajectoryServer::rcvOdometryCallback, this, ros::TransportHints().tcpNoDelay());
+
+        arming_client = handle.serviceClient<mavros_msgs::CommandBool>("/iris_0/mavros/cmd/arming");
+
+        // 注意检查服务名，通常是 cmd/command
+        command_client = handle.serviceClient<mavros_msgs::CommandLong>("/iris_0/mavros/cmd/command");
 
         _traj_sub =
             handle.subscribe("/drone0/trajectory", 2, &TrajectoryServer::rcvTrajectoryCallabck, this);
@@ -202,10 +213,10 @@ public:
         if(state == INIT )
         {
             //ROS_WARN("[TRAJ SERVER] Pub initial pos command");
-            //_cmd.position   = _odom.pose.pose.position;
-            _cmd.position.x = 0.0;
-            _cmd.position.y = 0.0;
-            _cmd.position.z = 3.0;
+            _cmd.position   = _odom.pose.pose.position;
+            // _cmd.position.x = 0.0;
+            // _cmd.position.y = 0.0;
+            // _cmd.position.z = 3.0;
             
             _cmd.header.stamp = _odom.header.stamp;
             _cmd.header.frame_id = "/world";
@@ -225,6 +236,7 @@ public:
             _cmd.jerk.z = 0.0;
             _cmd.yaw = hover_yaw;
             _cmd_pub.publish(_cmd);
+            state = HOVER;
             // ROS_WARN("[TRAJ SERVER] Published initial pos command.");
             // visualization removed
             return;
@@ -236,7 +248,8 @@ public:
         // #2. try to calculate the new state
         if (state == TRAJ && ( (odom.header.stamp - _start_time).toSec() / mag_coeff > (_final_time - _start_time).toSec() ) )
         {
-            state = HOVER;
+            state = LAND;
+            hover_init_flag = 1;
             ROS_WARN("[TRAJ SERVER] Trajectory completed.");
             _traj_flag = quadrotor_msgs::PositionCommand::TRAJECTORY_STATUS_COMPLETED;
         }
@@ -306,17 +319,20 @@ public:
         {
             ROS_WARN("[SERVER] Aborting the trajectory.");
             state = HOVER;
+            hover_init_flag = 1;
             _traj_flag = quadrotor_msgs::PositionCommand::TRAJECTORY_STATUS_COMPLETED;
         }
         else if (traj.action == quadrotor_msgs::PolynomialTrajectory::ACTION_WARN_IMPOSSIBLE)
         {
             state = HOVER;
+            hover_init_flag = 1;
             hover_stop_flag = 0;
             _traj_flag = quadrotor_msgs::PositionCommand::TRAJECTORY_STATUS_IMPOSSIBLE;
         }
         else if(traj.action==quadrotor_msgs::PositionCommand::ACTION_STOP){
             ROS_WARN("Emergency!!!");
             state = HOVER;
+            hover_init_flag = 1;
             emegency_flag = true;
             _traj_flag = quadrotor_msgs::PositionCommand::TRAJECTORY_STATUS_COMPLETED;
         }
@@ -328,8 +344,9 @@ public:
         if (state == INIT) return;
         if (state == HOVER)
         {
-            if (_cmd.header.frame_id != "/world"){
+            if (hover_init_flag == 1){
                 _cmd.position = _odom.pose.pose.position;
+                hover_init_flag = 0;
             }
         
             // _cmd.position   = _odom.pose.pose.position;
@@ -457,6 +474,38 @@ public:
             // _cmd.yaw = atan2(_cmd.velocity.y, _cmd.velocity.x);
              _cmd.yaw = hover_yaw;
             _cmd.yaw_dot = 0.01;
+        }
+
+        if (state == LAND){
+                if (!disarm_triggered) {
+                // 使用 CommandLong 进行强制加锁
+                mavros_msgs::CommandLong disarm_cmd;
+                disarm_cmd.request.broadcast = false;
+                disarm_cmd.request.command = 400; // MAV_CMD_COMPONENT_ARM_DISARM
+                disarm_cmd.request.param1 = 0.0;  // 0: Disarm, 1: Arm
+                disarm_cmd.request.param2 = 21196.0; // 21196: 强制操作的 Magic Number (Force)
+
+                if (command_client.call(disarm_cmd) && disarm_cmd.response.success) {
+                    ROS_WARN("[TRAJ SERVER] FORCE DISARM sent successfully!");
+                    disarm_triggered = true;
+                } else {
+                    ROS_ERROR_THROTTLE(1.0, "[TRAJ SERVER] Failed to FORCE Disarm! Result: %d", disarm_cmd.response.result);
+                }
+            }
+            ROS_INFO_ONCE("current_position x: %.3f, y: %.3f, z: %.3f", _odom.pose.pose.position.x, _odom.pose.pose.position.y, _odom.pose.pose.position.z);
+            _cmd.position = _odom.pose.pose.position;
+            _cmd.velocity.x = 0.0;
+            _cmd.velocity.y = 0.0;
+            _cmd.velocity.z = 0.0;
+            
+            _cmd.acceleration.x = 0.0;
+            _cmd.acceleration.y = 0.0;
+            _cmd.acceleration.z = 0.0;
+
+            _cmd.jerk.x = 0.0;
+            _cmd.jerk.y = 0.0;
+            _cmd.jerk.z = 0.0;
+            _cmd.yaw = hover_yaw;
         }
         // #4. just publish
 

@@ -6,6 +6,7 @@
 #include <std_msgs/Empty.h>
 #include <quadrotor_msgs/PolynomialTrajectory.h>
 #include <traj_opt/traj_opt.h>
+#include <planning/target_estimator.hpp>
 
 #include <eigen3/Eigen/Core>
 #include <atomic>
@@ -27,6 +28,7 @@ class Nodelet : public nodelet::Nodelet {
 
   std::shared_ptr<vis_utils::VisUtils> visPtr_;
   std::shared_ptr<traj_opt::TrajOpt> trajOptPtr_;
+  std::shared_ptr<TargetEstimator> targetEstimatorPtr_;
 
   // dynamic reconfigure
   using DynCfg = planning::PlanningTuningConfig;
@@ -55,12 +57,23 @@ class Nodelet : public nodelet::Nodelet {
   bool wait_hover_ = true;
   bool force_hover_ = true;
 
-  int plan_hz_ = 10;
+  int plan_hz_ = 20;
 
   std::atomic_bool triger_received_ = ATOMIC_VAR_INIT(false);
 
-    // Position command publishing (similar to traj_server)
+  // Position command publishing (similar to traj_server)
   ros::Publisher traj_pub_;
+  ros::Subscriber odom_sub_;
+  Eigen::Vector3d odom_p_;
+  bool has_odom_ = false;
+
+  void odom_callback(const nav_msgs::OdometryConstPtr& msg) {
+    odom_p_(0) = msg->pose.pose.position.x;
+    odom_p_(1) = msg->pose.pose.position.y;
+    odom_p_(2) = msg->pose.pose.position.z;
+    ROS_INFO_ONCE("Odom received in planning nodelet.");
+    has_odom_ = true;
+  }
 
  quadrotor_msgs::PolynomialTrajectory traj2msg(Trajectory traj){
     static int count=0;
@@ -109,10 +122,29 @@ class Nodelet : public nodelet::Nodelet {
     Eigen::Quaterniond land_q(1, 0, 0, 0);
 
     iniState.setZero();
-    iniState.col(0) = init_p_;
+    if (has_odom_) {
+      iniState.col(0) = odom_p_;
+    } else {
+      iniState.col(0) = init_p_;
+    }
     iniState.col(1) = perching_v_;
+    
+    // --- Update Target State from Perception or Config ---
     target_p = perching_p_;
     target_v = perching_v_;
+
+    Eigen::Vector3d real_p, real_v;
+    if (targetEstimatorPtr_ && targetEstimatorPtr_->getTargetState(real_p, real_v)) {
+      target_p = real_p;
+      target_v = real_v;
+      //target_v.x() = 0.788;
+      ROS_INFO_THROTTLE(1.0, "[Planning] Using Real Target: P=%.2f %.2f %.2f", 
+                        target_p.x(), target_p.y(), target_p.z());
+    } else {
+      ROS_WARN_THROTTLE(5.0, "[Planning] Target lost or not init. Using Virtual Target.");
+    }
+    // ---------------------------------------------------
+
     target_q.x() = 0.0;
     target_q.y() = 0.0;
     target_q.z() = 0.0;
@@ -271,23 +303,34 @@ class Nodelet : public nodelet::Nodelet {
       if (debug_replan_ && t > 1.0 / plan_hz_ && traj.getTotalDuration() > 0.5) {
         // ros::Duration(3.0).sleep();
 
+        if (targetEstimatorPtr_) {
+          Eigen::Vector3d real_p, real_v;
+          if (targetEstimatorPtr_->getTargetState(real_p, real_v)) {
+            target_p = real_p;
+            target_v = real_v;
+          }
+        }
+
         iniState.col(0) = traj.getPos(t);
         iniState.col(1) = traj.getVel(t);
         iniState.col(2) = traj.getAcc(t);
         iniState.col(3) = traj.getJer(t);
         std::cout << "iniState: \n"
                   << iniState << std::endl;
+        std::cout << "target_p: " << target_p.transpose() << std::endl;
+        std::cout << "target_v: " << target_v.transpose() << std::endl;
         trajOptPtr_->generate_traj(iniState, target_p, target_v, land_q, 10, traj, t);
         visPtr_->visualize_traj(traj, "traj");
 
         quadrotor_msgs::PolynomialTrajectory traj_msg;
         traj_msg = traj2msg(traj);
-        traj_pub_.publish(traj_msg);        
+        traj_pub_.publish(traj_msg);
 
         t = 0;
         std::cout << "max omega: " << max_omega << std::endl;
       }
     }
+    std::cout << "Final Position: " << traj.getPos(traj.getTotalDuration()).transpose() << std::endl;
     std::cout << "tailV: " << traj.getVel(traj.getTotalDuration()).transpose() << std::endl;
     std::cout << "max thrust: " << traj.getMaxThrust() << std::endl;
     std::cout << "max Vel: " << traj.getMaxVelRate() << std::endl;
@@ -321,6 +364,7 @@ class Nodelet : public nodelet::Nodelet {
 
     visPtr_ = std::make_shared<vis_utils::VisUtils>(nh);
     trajOptPtr_ = std::make_shared<traj_opt::TrajOpt>(nh);
+    targetEstimatorPtr_ = std::make_shared<TargetEstimator>(nh);
 
     // dynamic reconfigure (runtime tuning)
     dyn_server_ = std::make_shared<DynServer>(nh);
@@ -383,6 +427,7 @@ class Nodelet : public nodelet::Nodelet {
     plan_timer_ = nh.createTimer(ros::Duration(1.0 / plan_hz_), &Nodelet::debug_timer_callback, this);
 
     triger_sub_ = nh.subscribe<geometry_msgs::PoseStamped>("triger", 10, &Nodelet::triger_callback, this, ros::TransportHints().tcpNoDelay());
+    odom_sub_ = nh.subscribe<nav_msgs::Odometry>("/iris_0/mavros/local_position/odom", 10, &Nodelet::odom_callback, this, ros::TransportHints().tcpNoDelay());
     ROS_WARN("Planning node initialized!");
   }
 

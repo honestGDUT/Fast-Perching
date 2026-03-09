@@ -31,6 +31,8 @@ add_library(${PROJECT_NAME}
 
 add_executable(traj_server src/traj_server.cpp)
 
+add_executable(test_traj_node src/test_traj_node.cpp)
+
 target_link_libraries(${PROJECT_NAME}
   ${catkin_LIBRARIES}
 )
@@ -38,4 +40,13 @@ target_link_libraries(${PROJECT_NAME}
 target_link_libraries(traj_server
   ${catkin_LIBRARIES}
   ${PROJECT_NAME}
+)
+
+target_link_libraries(test_traj_node
+  ${catkin_LIBRARIES}
+)
+
+# 让 roslaunch 能找到 launch 文件
+install(DIRECTORY launch/
+  DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION}/launch
 )

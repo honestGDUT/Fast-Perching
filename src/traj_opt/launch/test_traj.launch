@@ -1,0 +1,55 @@
+<launch>
+
+  <!-- ============================================================ -->
+  <!--  测试轨迹节点 launch 文件                                      -->
+  <!--  用法:                                                         -->
+  <!--    roslaunch traj_opt test_traj.launch                         -->
+  <!--    roslaunch traj_opt test_traj.launch shape:=square side:=3.0 -->
+  <!--    roslaunch traj_opt test_traj.launch shape:=heart heart_size:=1.2 period:=30.0 -->
+  <!--                                                                -->
+  <!--  启动后发送触发:                                                -->
+  <!--    rostopic pub /test_traj/start std_msgs/Empty "{}"           -->
+  <!--  停止:                                                         -->
+  <!--    rostopic pub /test_traj/stop  std_msgs/Empty "{}"           -->
+  <!-- ============================================================ -->
+
+  <!-- ========== 轨迹形状参数（可在命令行覆盖） ========== -->
+  <arg name="shape"     default="circle" />   <!-- "circle", "square", 或 "heart" -->
+
+  <!-- 圆形轨迹参数 -->
+  <arg name="radius"    default="1.5" />      <!-- 圆形半径 (m) -->
+  <arg name="period"    default="18.0" />      <!-- 一圈时间 (s), heart 建议 25~35s -->
+
+  <!-- 正方形轨迹参数 -->
+  <arg name="side"      default="2.0" />      <!-- 正方形边长 (m) -->
+  <arg name="speed"     default="0.8" />      <!-- 正方形飞行速度 (m/s) -->
+
+  <!-- 爱心轨迹参数 -->
+  <arg name="heart_size" default="1.0" />     <!-- 爱心大小缩放因子 (m), 宽度约 2*heart_size -->
+
+  <!-- 公共参数 -->
+  <arg name="height"    default="2.0" />      <!-- 默认飞行高度 (m), start时会被当前高度覆盖 -->
+  <arg name="center_x"  default="0.0" />      <!-- 轨迹中心 X, 0表示自动取当前位置 -->
+  <arg name="center_y"  default="0.0" />      <!-- 轨迹中心 Y, 0表示自动取当前位置 -->
+  <arg name="yaw"       default="1.5708" />   <!-- 固定偏航角 (rad), 默认 π/2 -->
+
+  <!-- ========== 测试轨迹节点 ========== -->
+  <node pkg="traj_opt" type="test_traj_node" name="test_traj_node" output="screen">
+    <param name="shape"     value="$(arg shape)" />
+    <param name="radius"    value="$(arg radius)" />
+    <param name="period"    value="$(arg period)" />
+    <param name="side"      value="$(arg side)" />
+    <param name="speed"     value="$(arg speed)" />
+    <param name="heart_size" value="$(arg heart_size)" />
+    <param name="height"    value="$(arg height)" />
+    <param name="center_x"  value="$(arg center_x)" />
+    <param name="center_y"  value="$(arg center_y)" />
+    <param name="yaw"       value="$(arg yaw)" />
+  </node>
+
+  <!-- ========== RViz 可视化 ========== -->
+  <node pkg="rviz" type="rviz" name="test_traj_rviz"
+        args="-d $(find traj_opt)/launch/test_traj.rviz"
+        required="false" />
+
+</launch>

@@ -48,11 +48,11 @@
       <remap from="~land_triger" to="/land_triger"/>
       <remap from="~target" to="/target/odom"/>
 
-      <param name="plan_hz" value="5"/>
+      <param name="plan_hz" value="20"/>
 
       <param name="K" value="16"/>
-      <param name="vmax" value="3.0"/>
-      <param name="amax" value="3.0"/>
+      <param name="vmax" value="2.0"/>
+      <param name="amax" value="2.0"/>
 
       <param name="thrust_max" value="15.0"/>
       <param name="thrust_min" value="5.0"/>
@@ -64,8 +64,8 @@
       <param name="platform_r" value="1.0"/>
       <param name="v_plus" value="0.3"/>
 
-      <param name="rhoT" value="10000.0"/>
-      <param name="rhoP" value="10000000.0"/>
+      <param name="rhoT" value="9000.0"/>
+      <param name="rhoP" value="100000000.0"/>
       <param name="rhoV" value="1000.0"/>
       <param name="rhoA" value="1000.0"/>
       <param name="rhoVt" value="100000.0"/>
@@ -85,7 +85,7 @@
              <vis_perception_prefix>/text_marker (visualization_msgs/Marker)
       -->
       <param name="use_perception" value="true"/>
-      <param name="rhoPerception" value="0.012"/>
+      <param name="rhoPerception" value="0.1"/>
       <!-- distance gating window [dmin, dmax] in meters -->
       <param name="perception_dmin" value="0.1"/>
       <param name="perception_dmax" value="4.0"/>
@@ -138,6 +138,12 @@
       <remap from="~odom" to="/iris_0/mavros/local_position/odom" />
       <remap from="~odometry" to="/iris_0/mavros/local_position/odom" />
       <remap from="~trajectory" to="trajectory"/>
+    </node>
+
+    <!-- Real Trajectory Visualization -->
+    <node pkg="vis_utils" type="draw_real_traj.py" name="draw_real_traj" output="screen">
+      <!-- You can change the target frame if your RViz fixed frame is not 'world' -->
+      <param name="target_frame" value="world"/>
     </node>
 
 
