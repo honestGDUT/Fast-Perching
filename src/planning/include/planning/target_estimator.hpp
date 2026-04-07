@@ -19,7 +19,7 @@ class TargetEstimator {
 
     int uav_id = 1;
     nh_.param("uav_id", uav_id, 1);
-    std::string detection_topic = "/uav" + std::to_string(uav_id) + "/prometheus/object_detection/landpad_det_map";
+    std::string detection_topic = "/uav" + std::to_string(uav_id) + "/object_detection/landpad_det_map";
     
     aruco_sub_ = nh_.subscribe<geometry_msgs::PoseStamped>(
         detection_topic, 10, &TargetEstimator::arucoCallback, this, ros::TransportHints().tcpNoDelay());
@@ -311,6 +311,7 @@ class TargetEstimator {
     last_vision_time_ = msg->header.stamp; // Update vision time
 
     updateEKF_Vision(curr_p);
+    ROS_WARN_ONCE("[TargetEstimator] Vision Update: P=%.2f %.2f %.2f", curr_p(0), curr_p(1), curr_p(2));
   }
 
   void debugCallback(const ros::TimerEvent& e) {

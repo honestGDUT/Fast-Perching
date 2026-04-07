@@ -1,0 +1,62 @@
+<launch>
+  <!--
+    UGV 直线巡航 + 返航控制
+
+    速度模式:
+      - constant: 恒速
+      - ramp:     匀加速（带最大速度上限）
+      - sine:     正弦速度（最小值 > 0）
+
+    运行中可切换:s
+      rostopic pub /ugv_0/speed_mode std_msgs/String "data: 'ramp'" -1
+      rostopic pub /ugv_0/return_home std_msgs/Empty "{}" -1
+  -->
+
+  <!-- 基本参数 -->
+  <arg name="speed_mode" default="constant" />
+  <arg name="cruise_speed" default="1.0" />
+
+  <!-- ramp 模式参数 -->
+  <arg name="ramp_start_speed" default="0.20" />
+  <arg name="ramp_accel" default="0.15" />
+  <arg name="ramp_max_speed" default="2.00" />
+
+  <!-- sine 模式参数 -->
+  <arg name="sine_base_speed" default="0.70" />
+  <arg name="sine_amp" default="0.20" />
+  <arg name="sine_freq" default="0.10" />
+
+  <!-- return home 参数 -->
+  <arg name="home_kp" default="0.8" />
+  <arg name="home_ka" default="1.6" />
+  <arg name="max_home_speed" default="0.9" />
+  <arg name="max_home_w" default="0.8" />
+  <arg name="home_reached_tol" default="0.4" />
+
+  <node pkg="planning"
+        type="move_ugv_square.py"
+        name="move_ugv_line"
+        output="screen">
+
+    <!-- 巡航模式与速度 -->
+    <param name="speed_mode" value="$(arg speed_mode)" />
+    <param name="cruise_speed" value="$(arg cruise_speed)" />
+
+    <!-- ramp -->
+    <param name="ramp_start_speed" value="$(arg ramp_start_speed)" />
+    <param name="ramp_accel" value="$(arg ramp_accel)" />
+    <param name="ramp_max_speed" value="$(arg ramp_max_speed)" />
+
+    <!-- sine -->
+    <param name="sine_base_speed" value="$(arg sine_base_speed)" />
+    <param name="sine_amp" value="$(arg sine_amp)" />
+    <param name="sine_freq" value="$(arg sine_freq)" />
+
+    <!-- return home -->
+    <param name="home_kp" value="$(arg home_kp)" />
+    <param name="home_ka" value="$(arg home_ka)" />
+    <param name="max_home_speed" value="$(arg max_home_speed)" />
+    <param name="max_home_w" value="$(arg max_home_w)" />
+    <param name="home_reached_tol" value="$(arg home_reached_tol)" />
+  </node>
+</launch>

@@ -10,6 +10,9 @@ find_package(catkin REQUIRED COMPONENTS
   roscpp
   vis_utils
   quadrotor_msgs
+  mavros_msgs
+  nav_msgs
+  geometry_msgs
 )
 
 catkin_package(
@@ -33,6 +36,8 @@ add_executable(traj_server src/traj_server.cpp)
 
 add_executable(test_traj_node src/test_traj_node.cpp)
 
+add_executable(px4_offboard_mission_node src/px4_offboard_mission_node.cpp)
+
 target_link_libraries(${PROJECT_NAME}
   ${catkin_LIBRARIES}
 )
@@ -43,6 +48,10 @@ target_link_libraries(traj_server
 )
 
 target_link_libraries(test_traj_node
+  ${catkin_LIBRARIES}
+)
+
+target_link_libraries(px4_offboard_mission_node
   ${catkin_LIBRARIES}
 )
 

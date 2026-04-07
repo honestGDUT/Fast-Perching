@@ -40,6 +40,12 @@ class TrajOpt {
     Eigen::Quaterniond q_bc_{1, 0, 0, 0};
     Eigen::Vector3d t_bc_{0, 0, 0};
 
+  // Funnel Params
+  double floor_z_ = 0.4;
+  double floor_R_hover_ = 0.2;
+  double floor_slope_ = 0.2;
+  double floor_z_flight_ = 3.0;
+
   // Protect runtime-updated tuning parameters.
   mutable std::mutex tuning_mtx_;
   // landing parameters
@@ -80,6 +86,15 @@ class TrajOpt {
   bool feasibleCheck(Trajectory& traj);
 
   void addTimeIntPenalty(double& cost);
+
+  double dbg_cost_floor_ = 0.0;
+  double dbg_cost_v_ = 0.0;
+  double dbg_cost_thrust_ = 0.0;
+  double dbg_cost_omega_ = 0.0;
+  double dbg_cost_omega_yaw_ = 0.0;
+  double dbg_cost_perception_ = 0.0;
+  double dbg_cost_perching_ = 0.0;
+
   bool grad_cost_v(const Eigen::Vector3d& v,
                    Eigen::Vector3d& gradv,
                    double& costv);
@@ -173,6 +188,13 @@ class TrajOpt {
       vis_perception_prefix_ = prefix;
   }
   
+  void updateFunnelParams(double floor_z, double floor_R_hover, double floor_slope, double floor_z_flight) {
+      floor_z_ = floor_z;
+      floor_R_hover_ = floor_R_hover;
+      floor_slope_ = floor_slope;
+      floor_z_flight_ = floor_z_flight;
+  }
+
   void setPauseDebug(bool pause) {
       pause_debug_ = pause;
   }

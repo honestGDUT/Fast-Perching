@@ -349,8 +349,8 @@ int main(int argc, char **argv)
 
     tf::TransformListener listener;
 
-    // 节点运行频率： 20hz 【视觉端解算频率大概为20HZ】
-    ros::Rate loopRate(60);
+    // 节点运行频率： 高一点以跟上摄像头的 110fps 帧率 （比如设置为150hz，实际速度受限于相机的回调）
+    ros::Rate loopRate(150);
     
     while (ros::ok())
     {
@@ -360,6 +360,12 @@ int main(int argc, char **argv)
             ROS_INFO_THROTTLE(5.0, "Waiting for image");
             continue;
         }
+
+        {
+            boost::unique_lock<boost::shared_mutex> lockImageStatus(mutex_image_status);
+            image_status = false; // Reset status so we wait for the next frame
+        }
+
         ROS_INFO_THROTTLE(10.0, "RUNNING ...");
 
         if (switch_state != is_suspanded)
@@ -641,8 +647,8 @@ int main(int argc, char **argv)
                     geometry_msgs::PoseStamped pose_in_tf = pose_now;
 
                     if (!pose_in_tf.header.frame_id.empty()) {
-                        // 等待变换可用（稍微给一点等待时间，防止TF稍滞后）
-                        if (listener.waitForTransform("map", pose_in_tf.header.frame_id, pose_in_tf.header.stamp, ros::Duration(0.1))) {
+                        // 等待变换可用（稍微给一点等待时间，防止TF滞后导致丢帧，但不要过长以免卡死线程）
+                        if (listener.waitForTransform("map", pose_in_tf.header.frame_id, pose_in_tf.header.stamp, ros::Duration(0.005))) {
                             listener.transformPose("map", pose_in_tf, pose_map);
                             position_map_pub.publish(pose_map);
                         } else {

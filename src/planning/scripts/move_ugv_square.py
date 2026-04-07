@@ -4,31 +4,50 @@ import time
 import tf
 from geometry_msgs.msg import Twist
 from nav_msgs.msg import Odometry
-from math import sqrt, pow, pi, atan2
+from std_msgs.msg import String, Empty
+from math import sqrt, pow, pi, atan2, sin
 
 class MoveSquareUGV:
     def __init__(self):
         rospy.init_node('move_ugv_square', anonymous=True)
         
-        # Publisher to control the UGV (catvehicle usually uses namespace/cmd_vel)
         self.cmd_pub = rospy.Publisher('/ugv_0/cmd_vel', Twist, queue_size=10)
-        
-        # Subscriber to get feedback
         self.odom_sub = rospy.Subscriber('/ugv_0/odom', Odometry, self.odom_callback)
+        self.mode_sub = rospy.Subscriber('/ugv_0/speed_mode', String, self.mode_callback)
+        self.home_sub = rospy.Subscriber('/ugv_0/return_home', Empty, self.home_callback)
         
         self.current_x = 0.0
         self.current_y = 0.0
         self.current_yaw = 0.0
         self.received_odom = False
         
+        self.start_x = None
+        self.start_y = None
+        self.start_yaw = None
+        
+        self.returning_home = False
+        self.mission_start_time = 0.0
+        
         self.rate = rospy.Rate(20) # 20Hz control loop
         
-        # Parameters
-        self.side_length = 20.0  # meters
-        self.straight_speed = 0.788 # m/s
-        self.turn_speed = 0.7    # m/s (Ackermann vehicle must move to turn)
-        self.turn_cmd_w = 0.5    # rad/s (steering command)
+        # Parameters from launch file
+        self.speed_mode = rospy.get_param('~speed_mode', 'constant')
+        self.cruise_speed = rospy.get_param('~cruise_speed', 2.0)
         
+        self.ramp_start_speed = rospy.get_param('~ramp_start_speed', 0.2)
+        self.ramp_accel = rospy.get_param('~ramp_accel', 0.15)
+        self.ramp_max_speed = rospy.get_param('~ramp_max_speed', 2.0)
+        
+        self.sine_base_speed = rospy.get_param('~sine_base_speed', 0.7)
+        self.sine_amp = rospy.get_param('~sine_amp', 0.2)
+        self.sine_freq = rospy.get_param('~sine_freq', 0.1)
+        
+        self.home_kp = rospy.get_param('~home_kp', 1.0)
+        self.home_ka = rospy.get_param('~home_ka', 2.0)
+        self.max_home_speed = rospy.get_param('~max_home_speed', 1.5)
+        self.max_home_w = rospy.get_param('~max_home_w', 1.0)
+        self.home_reached_tol = rospy.get_param('~home_reached_tol', 0.2)
+
     def odom_callback(self, msg):
         self.current_x = msg.pose.pose.position.x
         self.current_y = msg.pose.pose.position.y
@@ -41,7 +60,21 @@ class MoveSquareUGV:
         )
         euler = tf.transformations.euler_from_quaternion(quaternion)
         self.current_yaw = euler[2]
-        self.received_odom = True
+        
+        if not self.received_odom:
+            self.start_x = self.current_x
+            self.start_y = self.current_y
+            self.start_yaw = self.current_yaw
+            self.received_odom = True
+
+    def mode_callback(self, msg):
+        self.speed_mode = msg.data
+        rospy.loginfo(f"Speed mode switched to: {self.speed_mode}")
+        self.mission_start_time = rospy.Time.now().to_sec()
+
+    def home_callback(self, msg):
+        self.returning_home = True
+        rospy.loginfo("Return home command received!")
 
     def normalize_angle(self, angle):
         while angle > pi:
@@ -55,72 +88,86 @@ class MoveSquareUGV:
         self.cmd_pub.publish(cmd)
 
     def run(self):
-        # Wait for odom
         rospy.loginfo("Waiting for /ugv_0/odom...")
         while not self.received_odom and not rospy.is_shutdown():
             self.rate.sleep()
-        rospy.loginfo("Odom received. Starting Square Trajectory.")
+        rospy.loginfo(f"Odom received. Start Position: ({self.start_x:.2f}, {self.start_y:.2f}), Yaw: {self.start_yaw:.2f}")
         
-        # Give some time to stabilize
-        time.sleep(1.0)
+        self.mission_start_time = rospy.Time.now().to_sec()
 
-        for side in range(4):
-            if rospy.is_shutdown():
-                break
+        while not rospy.is_shutdown():
+            cmd = Twist()
+            
+            if not self.returning_home:
+                t = rospy.Time.now().to_sec() - self.mission_start_time
+                v = 0.0
                 
-            rospy.loginfo(f"--- Side {side+1}/4: Straight {self.side_length}m ---")
-            
-            # --- 1. Straight Line ---
-            start_x = self.current_x
-            start_y = self.current_y
-            
-            while not rospy.is_shutdown():
-                # Calculate distance moved
-                dx = self.current_x - start_x
-                dy = self.current_y - start_y
+                if self.speed_mode == 'constant':
+                    v = self.cruise_speed
+                elif self.speed_mode == 'ramp':
+                    v = self.ramp_start_speed + self.ramp_accel * t
+                    if v > self.ramp_max_speed:
+                        v = self.ramp_max_speed
+                elif self.speed_mode == 'sine':
+                    v = self.sine_base_speed + self.sine_amp * sin(2 * pi * self.sine_freq * t)
+                else:
+                    v = self.cruise_speed
+                
+                cmd.linear.x = v
+                cmd.angular.z = 0.0
+                
+            else: # returning_home == True
+                dx = self.start_x - self.current_x
+                dy = self.start_y - self.current_y
                 dist = sqrt(dx*dx + dy*dy)
                 
-                if dist >= self.side_length:
-                    break
-                
-                cmd = Twist()
-                cmd.linear.x = self.straight_speed
-                cmd.angular.z = 0.0
-                self.cmd_pub.publish(cmd)
-                self.rate.sleep()
+                if dist > self.home_reached_tol:
+                    # Move to start position
+                    angle_to_goal = atan2(dy, dx)
+                    angle_diff = self.normalize_angle(angle_to_goal - self.current_yaw)
+                    
+                    v = self.home_kp * dist
+                    if v > self.max_home_speed:
+                        v = self.max_home_speed
+                        
+                    # Reverse if goal is behind
+                    if abs(angle_diff) > pi/2:
+                        v = -v
+                        angle_to_goal = self.normalize_angle(angle_to_goal + pi)
+                        angle_diff = self.normalize_angle(angle_to_goal - self.current_yaw)
+                    
+                    w = self.home_ka * angle_diff
+                    if w > self.max_home_w:
+                        w = self.max_home_w
+                    elif w < -self.max_home_w:
+                        w = -self.max_home_w
+                        
+                    cmd.linear.x = v
+                    cmd.angular.z = w
+                else:
+                    # At start position, correct heading
+                    angle_diff = self.normalize_angle(self.start_yaw - self.current_yaw)
+                    if abs(angle_diff) > 0.05:
+                        w = self.home_ka * angle_diff
+                        if w > self.max_home_w:
+                            w = self.max_home_w
+                        elif w < -self.max_home_w:
+                            w = -self.max_home_w
+                            
+                        # If vehicle is purely Ackermann, it cannot turn with 0 linear velocity.
+                        # But for generic/skid-steer models, spinning in place works perfectly.
+                        cmd.linear.x = 0.0 
+                        cmd.angular.z = w
+                    else:
+                        cmd.linear.x = 0.0
+                        cmd.angular.z = 0.0
             
-            # --- 2. Turn 90 Degrees (Left) ---
-            # Ideally turn 90 degrees relative to start of turn
-            rospy.loginfo(f"--- Corner {side+1}/4: Turning 90 deg Left ---")
-            
-            start_yaw = self.current_yaw
-            target_yaw_diff = pi / 2.0
-            
-            while not rospy.is_shutdown():
-                # Current diff
-                angle_moved = self.normalize_angle(self.current_yaw - start_yaw)
-                
-                # Check if we turned enough (using abs to handle potential wraparound logic if simplistic)
-                # Here we expect positive increment (Left turn)
-                if angle_moved >= target_yaw_diff - 0.05: # 0.05 tolerance
-                    break
-                
-                cmd = Twist()
-                cmd.linear.x = self.turn_speed # must move to turn
-                cmd.angular.z = self.turn_cmd_w
-                self.cmd_pub.publish(cmd)
-                self.rate.sleep()
-            
-            # Brief pause to settle steering? (Optional)
-            
-        rospy.loginfo("Trajectory Finished. Stopping.")
-        self.stop()
+            self.cmd_pub.publish(cmd)
+            self.rate.sleep()
 
 if __name__ == '__main__':
     try:
         node = MoveSquareUGV()
-        # Give publisher time to connect
-        time.sleep(1.0)
         node.run()
     except rospy.ROSInterruptException:
         pass

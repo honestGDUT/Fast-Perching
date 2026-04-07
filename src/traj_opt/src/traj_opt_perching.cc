@@ -515,6 +515,15 @@ bool TrajOpt::generate_traj(const Eigen::MatrixXd& iniState,
   // std::cout << "innerloop costs: " << tictoc_innerloop_ * 1e-6 << "ms" << std::endl;
   // std::cout << "integral costs: " << tictoc_integral_ * 1e-6 << "ms" << std::endl;
   std::cout << "optmization costs: " << (toc - tic).count() * 1e-6 << "ms" << std::endl;
+  std::cout << "--- Trajectory Penalty Costs Impact ---" << std::endl;
+  std::cout << " Floor: " << dbg_cost_floor_ << std::endl;
+  std::cout << " Velocity: " << dbg_cost_v_ << std::endl;
+  std::cout << " Thrust: " << dbg_cost_thrust_ << std::endl;
+  std::cout << " Omega: " << dbg_cost_omega_ << std::endl;
+  std::cout << " Omega Yaw: " << dbg_cost_omega_yaw_ << std::endl;
+  std::cout << " Perception: " << dbg_cost_perception_ << std::endl;
+  std::cout << " Perching: " << dbg_cost_perching_ << std::endl;
+  std::cout << "---------------------------------------" << std::endl;
   // std::cout << "\033[32m>iter times: " << iter_times_ << "\033[0m" << std::endl;
   if (pause_debug_) {
     std::this_thread::sleep_for(std::chrono::milliseconds(1000));
@@ -550,6 +559,14 @@ bool TrajOpt::generate_traj(const Eigen::MatrixXd& iniState,
 }
 
 void TrajOpt::addTimeIntPenalty(double& cost) {
+  dbg_cost_floor_ = 0.0;
+  dbg_cost_v_ = 0.0;
+  dbg_cost_thrust_ = 0.0;
+  dbg_cost_omega_ = 0.0;
+  dbg_cost_omega_yaw_ = 0.0;
+  dbg_cost_perception_ = 0.0;
+  dbg_cost_perching_ = 0.0;
+  
   Eigen::Vector3d pos, vel, acc, jer, snp;
   Eigen::Vector3d grad_tmp, grad_tmp2, grad_tmp3, grad_p, grad_v, grad_a, grad_j;
   double cost_tmp, cost_inner;
@@ -617,21 +634,28 @@ void TrajOpt::addTimeIntPenalty(double& cost) {
                                              << " val=" << cval);
       };
 
+      double dur2now = (i + alpha) * mincoOpt_.t(1);
+      Eigen::Vector3d car_p = car_p_ + car_v_ * dur2now;
+
+      double grad_car_t_floor = 0.0;
       if (grad_cost_floor(pos, grad_tmp, cost_tmp)) {
         grad_p += grad_tmp;
         cost_inner += cost_tmp;
+        dbg_cost_floor_ += omg * step * cost_tmp;
         dbgCostCheck("floor.cost_tmp", cost_tmp);
       }
 
       if (grad_cost_v(vel, grad_tmp, cost_tmp)) {
         grad_v += grad_tmp;
         cost_inner += cost_tmp;
+        dbg_cost_v_ += omg * step * cost_tmp;
         dbgCostCheck("vel.cost_tmp", cost_tmp);
       }
 
       if (grad_cost_thrust(acc, grad_tmp, cost_tmp)) {
         grad_a += grad_tmp;
         cost_inner += cost_tmp;
+        dbg_cost_thrust_ += omg * step * cost_tmp;
         dbgCostCheck("thrust.cost_tmp", cost_tmp);
       }
 
@@ -639,6 +663,7 @@ void TrajOpt::addTimeIntPenalty(double& cost) {
         grad_a += grad_tmp;
         grad_j += grad_tmp2;
         cost_inner += cost_tmp;
+        dbg_cost_omega_ += omg * step * cost_tmp;
         dbgCostCheck("omega.cost_tmp", cost_tmp);
       }
 
@@ -646,11 +671,9 @@ void TrajOpt::addTimeIntPenalty(double& cost) {
         grad_a += grad_tmp;
         grad_j += grad_tmp2;
         cost_inner += cost_tmp;
+        dbg_cost_omega_yaw_ += omg * step * cost_tmp;
         dbgCostCheck("omega_yaw.cost_tmp", cost_tmp);
       }
-
-      double dur2now = (i + alpha) * mincoOpt_.t(1);
-      Eigen::Vector3d car_p = car_p_ + car_v_ * dur2now;
 
       if (use_perception_) {
         if (pause_debug_) {
@@ -662,6 +685,7 @@ void TrajOpt::addTimeIntPenalty(double& cost) {
           grad_p += grad_tmp;
           grad_a += grad_tmp2;
           cost_inner += cost_tmp;
+          dbg_cost_perception_ += omg * step * cost_tmp;
           dbgCostCheck("perception.cost_tmp", cost_tmp);
         }
 
@@ -685,9 +709,10 @@ void TrajOpt::addTimeIntPenalty(double& cost) {
         grad_p += grad_tmp;
         grad_a += grad_tmp2;
         cost_inner += cost_tmp;
+        dbg_cost_perching_ += omg * step * cost_tmp;
         dbgCostCheck("perching_collision.cost_tmp", cost_tmp);
       }
-      double grad_car_t = grad_tmp3.dot(car_v_);
+      double grad_car_t = grad_tmp3.dot(car_v_) + grad_car_t_floor;
 
       gradViola_c = beta0 * grad_p.transpose();
       gradViola_t = grad_p.transpose() * vel;
@@ -1255,9 +1280,7 @@ bool TrajOpt::grad_cost_floor(const Eigen::Vector3d& p,
   } else {
     return false;
   }
-}
-
-// plate: \Epsilon = \left{ x = RBu + c | \norm(u) \leq r \right}
+}// plate: \Epsilon = \left{ x = RBu + c | \norm(u) \leq r \right}
 // x \in R_{3\times1}, u \in R_{2\times1}, B \in R_{3\times2}
 // c: center of the plate; p: center of the drone bottom
 //  c = p - l * z_b

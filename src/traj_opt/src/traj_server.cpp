@@ -246,7 +246,11 @@ public:
         // change the order between #2 and #3. zxzxzxzx
         
         // #2. try to calculate the new state
-        if (state == TRAJ && ( (odom.header.stamp - _start_time).toSec() / mag_coeff > (_final_time - _start_time).toSec() ) )
+        // 判定条件：
+        // 1. odom.header.stamp - _start_time : 当前实际时间距离轨迹开始经过了多久
+        // 2. / mag_coeff : 用于如果做了时间缩放(时间膨胀/收缩系数)
+        // 3. > (_final_time - _start_time) : 如果实际上跑的时间超过了这条轨迹规定的总时长，就认为跑完了
+        if (state == TRAJ && ( (odom.header.stamp - _start_time).toSec() / mag_coeff >= (_final_time - _start_time).toSec() ) )
         {
             state = LAND;
             hover_init_flag = 1;
@@ -392,7 +396,8 @@ public:
             _cmd.jerk.x = 0.0;
             _cmd.jerk.y = 0.0;
             _cmd.jerk.z = 0.0;
-            _cmd.yaw = atan2(_odom.pose.pose.orientation.y, _odom.pose.pose.orientation.x);
+            _cmd.yaw = atan2(_cmd.velocity.y, _cmd.velocity.x);
+            // _cmd.yaw = hover_yaw;
         }
         // #2. locate the trajectory segment
         if (state == TRAJ)
@@ -471,8 +476,8 @@ public:
             _cmd.jerk.x = jerk[0];
             _cmd.jerk.y = jerk[1];
             _cmd.jerk.z = jerk[2]; 
-            // _cmd.yaw = atan2(_cmd.velocity.y, _cmd.velocity.x);
-             _cmd.yaw = hover_yaw;
+            _cmd.yaw = atan2(_cmd.velocity.y, _cmd.velocity.x);
+            //  _cmd.yaw = hover_yaw;
             _cmd.yaw_dot = 0.01;
         }
 
@@ -493,7 +498,8 @@ public:
                 }
             }
             ROS_INFO_ONCE("current_position x: %.3f, y: %.3f, z: %.3f", _odom.pose.pose.position.x, _odom.pose.pose.position.y, _odom.pose.pose.position.z);
-            _cmd.position = _odom.pose.pose.position;
+            // 保持 _cmd.position 为轨迹末尾的期望位置，而不是跟随无人机当前位置
+            // 否则在落地的瞬间或者产生延迟时，命令位置会发生跳变和剧震
             _cmd.velocity.x = 0.0;
             _cmd.velocity.y = 0.0;
             _cmd.velocity.z = 0.0;
