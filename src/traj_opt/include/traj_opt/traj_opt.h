@@ -78,6 +78,7 @@ class TrajOpt {
   bool generate_traj(const Eigen::MatrixXd& iniState,
                      const Eigen::Vector3d& car_p,
                      const Eigen::Vector3d& car_v,
+                     const Eigen::Vector3d& car_a,
                      const Eigen::Quaterniond& land_q,
                      const int& N,
                      Trajectory& traj, 

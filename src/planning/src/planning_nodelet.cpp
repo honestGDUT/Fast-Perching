@@ -48,6 +48,12 @@ class Nodelet : public nodelet::Nodelet {
   Eigen::Vector3d perching_p_, perching_v_, perching_axis_;
   double perching_theta_;
   
+  // Sine curve simulation
+  double perching_a_amp_x_ = 0.0;
+  double perching_a_amp_y_ = 0.0;
+  double perching_a_amp_z_ = 0.0;
+  double perching_a_freq_ = 0.0;
+  
   // Initial state for replanning debug
   Eigen::Vector3d init_p_;
 
@@ -168,7 +174,14 @@ class Nodelet : public nodelet::Nodelet {
               << land_q.y() << ","
               << land_q.z() << "," << std::endl;
 
-    generate_new_traj_success = trajOptPtr_->generate_traj(iniState, target_p, target_v, land_q, 10, traj);
+    Eigen::Vector3d init_target_a(
+      perching_a_amp_x_ * sin(0.0),
+      perching_a_amp_y_ * sin(0.0),
+      perching_a_amp_z_ * sin(0.0)
+    );
+    if(targetEstimatorPtr_) { init_target_a.setZero(); }
+
+    generate_new_traj_success = trajOptPtr_->generate_traj(iniState, target_p, target_v, init_target_a, land_q, 10, traj);
     if (generate_new_traj_success) {
       visPtr_->visualize_traj(traj, "traj");
 
@@ -223,7 +236,8 @@ class Nodelet : public nodelet::Nodelet {
     double dt = 0.001;
     Eigen::Quaterniond q_last;
     double max_omega = 0;
-    for (double t = 0; t <= traj.getTotalDuration(); t += dt) {
+    double global_t = 0.0;
+    for (double t = 0; t <= traj.getTotalDuration(); t += dt, global_t += dt) {
       ros::Duration(dt).sleep();
       // drone
       Eigen::Vector3d p = traj.getPos(t);
@@ -283,9 +297,12 @@ class Nodelet : public nodelet::Nodelet {
         visPtr_->pub_msg(msg, "odom");
       }
       // target
-      // Eigen::Vector3d fake_target_v = target_v * (1.0 + 0.5 * sin(1e6 * t));
-      // target_p = target_p + fake_target_v * dt;
-      // target_v *= 1.0001;
+      Eigen::Vector3d fake_target_a;
+      fake_target_a.x() = perching_a_amp_x_ * sin(2 * M_PI * perching_a_freq_ * global_t);
+      fake_target_a.y() = perching_a_amp_y_ * sin(2 * M_PI * perching_a_freq_ * global_t);
+      fake_target_a.z() = perching_a_amp_z_ * sin(2 * M_PI * perching_a_freq_ * global_t);
+      
+      target_v = target_v + fake_target_a * dt; // Update the tracking velocity
       target_p = target_p + target_v * dt;
       msg.pose.pose.position.x = target_p.x();
       msg.pose.pose.position.y = target_p.y();
@@ -319,7 +336,7 @@ class Nodelet : public nodelet::Nodelet {
                   << iniState << std::endl;
         std::cout << "target_p: " << target_p.transpose() << std::endl;
         std::cout << "target_v: " << target_v.transpose() << std::endl;
-        trajOptPtr_->generate_traj(iniState, target_p, target_v, land_q, 10, traj, t);
+        trajOptPtr_->generate_traj(iniState, target_p, target_v, fake_target_a, land_q, 10, traj, t);
         visPtr_->visualize_traj(traj, "traj");
 
         quadrotor_msgs::PolynomialTrajectory traj_msg;
@@ -357,6 +374,11 @@ class Nodelet : public nodelet::Nodelet {
     nh.getParam("perching_axis_z", perching_axis_.z());
     nh.getParam("perching_theta", perching_theta_);
     
+    nh.getParam("perching_a_amp_x", perching_a_amp_x_);
+    nh.getParam("perching_a_amp_y", perching_a_amp_y_);
+    nh.getParam("perching_a_amp_z", perching_a_amp_z_);
+    nh.getParam("perching_a_freq", perching_a_freq_);
+    
     // Initial State defaults
     nh.param("init_x", init_p_.x(), 0.0);
     nh.param("init_y", init_p_.y(), 0.0);
@@ -376,6 +398,10 @@ class Nodelet : public nodelet::Nodelet {
       perching_v_.x() = config.perching_vx;
       perching_v_.y() = config.perching_vy;
       perching_v_.z() = config.perching_vz;
+      perching_a_amp_x_ = config.perching_a_amp_x;
+      perching_a_amp_y_ = config.perching_a_amp_y;
+      perching_a_amp_z_ = config.perching_a_amp_z;
+      perching_a_freq_  = config.perching_a_freq;
       perching_axis_.x() = config.perching_axis_x;
       perching_axis_.y() = config.perching_axis_y;
       perching_axis_.z() = config.perching_axis_z;

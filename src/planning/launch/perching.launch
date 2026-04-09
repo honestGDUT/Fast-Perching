@@ -115,9 +115,14 @@
       <!-- <param name="perching_pz" value="1.0"/> -->
       <!-- <param name="perching_pz" value="1.5"/> -->
       <param name="perching_pz" value="1.5"/>
-      <param name="perching_vx" value="0.0"/>
+      <param name="perching_vx" value="1.0"/>
       <param name="perching_vy" value="0.0"/>
       <param name="perching_vz" value="0.0"/>
+
+      <param name="perching_a_amp_x" value="50.0"/>
+      <param name="perching_a_amp_y" value="0.0"/>
+      <param name="perching_a_amp_z" value="0.0"/>
+      <param name="perching_a_freq" value="50.0"/>
 
       <param name="perching_axis_x" value="0.0"/>
       <param name="perching_axis_y" value="1.0"/>

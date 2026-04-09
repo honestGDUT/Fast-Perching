@@ -48,7 +48,7 @@ static inline void dbgPrintOncePerSecPerception(const std::string& tag,
                                   << " thrust_norm=" << thrust_norm);
 }
 
-static Eigen::Vector3d car_p_, car_v_;
+static Eigen::Vector3d car_p_, car_v_, car_a_;
 static Eigen::Vector3d tail_q_v_;
 static Eigen::Vector3d g_(0, 0, -9.8);
 static Eigen::Vector3d land_v_;
@@ -222,8 +222,12 @@ static inline double objectiveFunc(void* ptrObj,
   Eigen::Vector3d tailV, grad_tailV;
   forwardTailV(vt, tailV);
 
+  double dist0 = (obj.initS_.col(0) - car_p_).norm();
+  double tw_b = std::max(0.0, std::min(1.0, (dist0 - 3.0) / 5.0));
+  double w_b = 1.0 - tw_b * tw_b * (3.0 - 2.0 * tw_b);
+
   Eigen::MatrixXd tailS(3, 4);
-  tailS.col(0) = car_p_ + car_v_ * obj.N_ * dT + tail_q_v_ * obj.robot_l_;
+  tailS.col(0) = car_p_ + car_v_ * obj.N_ * dT + w_b * 0.5 * car_a_ * obj.N_ * obj.N_ * dT * dT + tail_q_v_ * obj.robot_l_;
   tailS.col(1) = tailV;
   tailS.col(2) = forward_thrust(tail_f) * tail_q_v_ + g_;
   tailS.col(3).setZero();
@@ -260,7 +264,7 @@ static inline double objectiveFunc(void* ptrObj,
   tictoc_innerloop_ += (toc - tic).count();
   // std::cout << "cost of penalty: " << cost - cost_with_only_energy << std::endl;
 
-  obj.mincoOpt_.gdT += obj.mincoOpt_.gdTail.col(0).dot(obj.N_ * car_v_);
+  obj.mincoOpt_.gdT += obj.mincoOpt_.gdTail.col(0).dot(obj.N_ * (car_v_ + w_b * car_a_ * obj.N_ * dT));
   grad_tailV = obj.mincoOpt_.gdTail.col(1);
   double grad_thrust = obj.mincoOpt_.gdTail.col(2).dot(tail_q_v_);
   addLayerThrust(tail_f, grad_thrust, grad_f);
@@ -304,8 +308,12 @@ static inline int earlyExit(void* ptrObj,
     Eigen::Vector3d tailV;
     forwardTailV(vt, tailV);
 
+    double dist0 = (obj.initS_.col(0) - car_p_).norm();
+    double tw_b = std::max(0.0, std::min(1.0, (dist0 - 3.0) / 5.0));
+    double w_b = 1.0 - tw_b * tw_b * (3.0 - 2.0 * tw_b);
+
     Eigen::MatrixXd tailS(3, 4);
-    tailS.col(0) = car_p_ + car_v_ * T + tail_q_v_ * obj.robot_l_;
+    tailS.col(0) = car_p_ + car_v_ * T + w_b * 0.5 * car_a_ * T * T + tail_q_v_ * obj.robot_l_;
     tailS.col(1) = tailV;
     tailS.col(2) = forward_thrust(tail_f) * tail_q_v_ + g_;
     tailS.col(3).setZero();
@@ -390,6 +398,7 @@ static double getMaxOmega(Trajectory& traj) {
 bool TrajOpt::generate_traj(const Eigen::MatrixXd& iniState,
                             const Eigen::Vector3d& car_p,
                             const Eigen::Vector3d& car_v,
+                            const Eigen::Vector3d& car_a,
                             const Eigen::Quaterniond& land_q,
                             const int& N,
                             Trajectory& traj,
@@ -404,6 +413,7 @@ bool TrajOpt::generate_traj(const Eigen::MatrixXd& iniState,
   Eigen::Map<Eigen::Vector2d> vt(x_ + dim_t_ + 3 * dim_p_ + 1);
   car_p_ = car_p;
   car_v_ = car_v;
+  car_a_ = car_a;
   // std::cout << "land_q: "
   //           << land_q.w() << ","
   //           << land_q.x() << ","
@@ -454,9 +464,14 @@ bool TrajOpt::generate_traj(const Eigen::MatrixXd& iniState,
     double T_bvp = (bvp_f.col(0) - bvp_i.col(0)).norm() / vmax_;
     CoefficientMat coeffMat;
     double max_omega = 0;
+    double dist0 = (iniState.col(0) - car_p_).norm();
+    double tw_b = std::max(0.0, std::min(1.0, (dist0 - 3.0) / 5.0));
+    double w_b = 1.0 - tw_b * tw_b * (3.0 - 2.0 * tw_b);
+
     do {
       T_bvp += 1.0;
-      bvp_f.col(0) = car_p_ + car_v_ * T_bvp;
+      bvp_f.col(0) = car_p_ + car_v_ * T_bvp + w_b * 0.5 * car_a_ * T_bvp * T_bvp;
+      bvp_f.col(1) = car_v_ + w_b * car_a_ * T_bvp;
       bvp(T_bvp, bvp_i, bvp_f, coeffMat);
       std::vector<double> durs{T_bvp};
       std::vector<CoefficientMat> coeffs{coeffMat};
@@ -534,10 +549,14 @@ bool TrajOpt::generate_traj(const Eigen::MatrixXd& iniState,
   }
   double dT = expC2(t);
   double T = N_ * dT;
+  double dist0 = (initS_.col(0) - car_p_).norm();
+  double tw_b = std::max(0.0, std::min(1.0, (dist0 - 3.0) / 5.0));
+  double w_b = 1.0 - tw_b * tw_b * (3.0 - 2.0 * tw_b);
+
   Eigen::Vector3d tailV;
   forwardTailV(vt, tailV);
   Eigen::MatrixXd tailS(3, 4);
-  tailS.col(0) = car_p_ + car_v_ * T + tail_q_v_ * robot_l_;
+  tailS.col(0) = car_p_ + car_v_ * T + w_b * 0.5 * car_a_ * T * T + tail_q_v_ * robot_l_;
   tailS.col(1) = tailV;
   tailS.col(2) = forward_thrust(tail_f) * tail_q_v_ + g_;
   tailS.col(3).setZero();
@@ -635,7 +654,21 @@ void TrajOpt::addTimeIntPenalty(double& cost) {
       };
 
       double dur2now = (i + alpha) * mincoOpt_.t(1);
-      Eigen::Vector3d car_p = car_p_ + car_v_ * dur2now;
+      Eigen::Vector3d p_cv = car_p_ + car_v_ * dur2now;
+      Eigen::Vector3d diff = pos - p_cv;
+      double dist = diff.norm();
+      
+      double t_w = std::max(0.0, std::min(1.0, (dist - 3.0) / 5.0));
+      double w = 1.0 - t_w * t_w * (3.0 - 2.0 * t_w);
+      double dw_ddist = (t_w > 0.0 && t_w < 1.0) ? (-1.2 * t_w * (1.0 - t_w)) : 0.0;
+      
+      Eigen::Vector3d car_p = p_cv + 0.5 * car_a_ * dur2now * dur2now * w;
+
+      Eigen::Vector3d dw_dpos = Eigen::Vector3d::Zero();
+      if (dist > 1e-4) dw_dpos = dw_ddist * diff / dist;
+      double dw_dt = (dist > 1e-4) ? (dw_ddist * diff.dot(-car_v_) / dist) : 0.0;
+
+      Eigen::Vector3d total_grad_car_p = Eigen::Vector3d::Zero();
 
       double grad_car_t_floor = 0.0;
       if (grad_cost_floor(pos, grad_tmp, cost_tmp)) {
@@ -684,6 +717,7 @@ void TrajOpt::addTimeIntPenalty(double& cost) {
                                  cost_tmp)) {
           grad_p += grad_tmp;
           grad_a += grad_tmp2;
+          total_grad_car_p += grad_tmp3;
           cost_inner += cost_tmp;
           dbg_cost_perception_ += omg * step * cost_tmp;
           dbgCostCheck("perception.cost_tmp", cost_tmp);
@@ -708,12 +742,18 @@ void TrajOpt::addTimeIntPenalty(double& cost) {
                                        cost_tmp)) {
         grad_p += grad_tmp;
         grad_a += grad_tmp2;
+        total_grad_car_p += grad_tmp3;
         cost_inner += cost_tmp;
         dbg_cost_perching_ += omg * step * cost_tmp;
         dbgCostCheck("perching_collision.cost_tmp", cost_tmp);
       }
-      double grad_car_t = grad_tmp3.dot(car_v_) + grad_car_t_floor;
-
+      
+      // 添加加速度权重因子的位移梯度 (即因无人机位置引起权重改变，而引起惩罚项变化导致的梯度)
+      grad_p += dw_dpos * (0.5 * car_a_.dot(total_grad_car_p) * dur2now * dur2now);
+      
+      // 时间 t 梯度不仅包含目标纯运动产生的速度和加速度项，还包含平滑权重的由于 t 变化引起的导数
+      double grad_car_t = total_grad_car_p.dot(car_v_ + car_a_ * w * dur2now + 0.5 * car_a_ * dur2now * dur2now * dw_dt) + grad_car_t_floor;
+      
       gradViola_c = beta0 * grad_p.transpose();
       gradViola_t = grad_p.transpose() * vel;
       gradViola_c += beta1 * grad_v.transpose();
