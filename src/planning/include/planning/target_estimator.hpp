@@ -25,7 +25,7 @@ class TargetEstimator {
         detection_topic, 10, &TargetEstimator::arucoCallback, this, ros::TransportHints().tcpNoDelay());                                                                          
         
     std::string target_odom_topic;
-    nh_.param<std::string>("target_odom_topic", target_odom_topic, "/drone0/planning/target_odom");
+    nh_.param<std::string>("target_odom_topic", target_odom_topic, "/ugv_0/odom");
     std::string target_vel_topic;
     nh_.param<std::string>("target_vel_topic", target_vel_topic, "/ugv_0/vel");
 
@@ -209,8 +209,7 @@ class TargetEstimator {
   void odomCallback(const nav_msgs::OdometryConstPtr& msg) {
     ROS_INFO_ONCE("[TargetEstimator] Entered odomCallback! Msg frame: %s", msg->header.frame_id.c_str());
     
-    // Extract valid states from python sim via parser
-    ack_parser_.processOdom(msg);
+
     
     // Publish corrected odom (original x - 0.6)
     nav_msgs::Odometry corrected_msg = *msg;
@@ -231,7 +230,13 @@ class TargetEstimator {
     double py = msg->pose.pose.position.y + ugv_x_offset_ * std::sin(yaw);
     double pz = msg->pose.pose.position.z + ugv_z_offset_;
     Eigen::Vector3d raw_p(px, py, pz);
-    
+    // Extract valid states from python sim via parser
+    nav_msgs::OdometryPtr ackermann_corrected_msg(new nav_msgs::Odometry(*msg));
+    ackermann_corrected_msg->pose.pose.position.x += ugv_x_offset_ * std::cos(yaw);
+    ackermann_corrected_msg->pose.pose.position.y += ugv_x_offset_ * std::sin(yaw);
+    ackermann_corrected_msg->pose.pose.position.z += ugv_z_offset_;
+    ack_parser_.processOdom(ackermann_corrected_msg);
+
     Eigen::Vector3d raw_v_body(msg->twist.twist.linear.x, msg->twist.twist.linear.y, msg->twist.twist.linear.z);
     Eigen::Quaterniond q(qw, qx, qy, qz);
     // Eigen::Vector3d raw_v_world = q * raw_v_body;

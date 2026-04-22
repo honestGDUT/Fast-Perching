@@ -141,8 +141,8 @@
       <!-- <param name="target_odom_topic" value="/ugv_0/odom" />
       <param name="target_vel_topic" value="/ugv_0/vel" />
       <param name="car_stop_topic" value="/move_ugv_curve/stop" /> -->
-      <param name="ugv_z_offset" value="1.6"/>
-      <param name="ugv_x_offset" value="0.5"/>
+      <param name="ugv_z_offset" value="1.97"/>
+      <param name="ugv_x_offset" value="0.1"/>
     </node>
 
 
@@ -152,37 +152,6 @@
 
 
 <group ns="target" >
-    <arg name="sim_target" default="true" />
-    <node pkg="planning" type="ackermann_sim.py" name="ackermann_sim_node" output="screen" if="$(arg sim_target)">
-        <!-- 开启跑预设曲线模式 -->
-        <param name="use_curve" value="true" />
-        
-        <!-- 曲线类型选择：8_figure (八字形) 或 s_curve (S型前进曲线) 或 straight_line (直线) -->
-        <param name="curve_type" value="s_curve" />
-        
-        <!-- 改变最大速度 -->
-        <param name="max_speed" value="1.5" />
-        
-        <!-- 定义轨迹参数 -->
-        <param name="curve_center_x" value="6.0" />
-        <param name="curve_center_y" value="0.0" />
-        <!-- (新增) 回旋线八字形配置 -->
-        
-        <!-- 设定小车打方向盘的过渡距离 -->
-        <!-- 值越大，车打方向盘越温柔，直线进入弯道的过程越长，车身越稳定 -->
-        <param name="g2_L_c" value="2.0" />
-
-        <!-- 设定弯心(最旁边圆弧)的轨迹半径 -->
-        <!-- 值越大，两侧圆环越大，越占地，但也越能让车全速冲过而不侧滑 -->
-        <!-- (注: 如果设置过小, 比如 0.5, 节点会自动将其强制提升到小车能转出的理论最小半径) -->
-        <param name="g2_r_arc" value="5.5" />
-
-        <!-- 设定中心交叉点的锐利度(出弯汇合或发车角), 单位是 角度(度) -->
-        <!-- 常见取值 20 - 45 度。角度越大，整个8字形像两颗肥胖的圆球粘在一起；
-             角度向10度甚至5度靠近，整个8字形会被横向极为拉长、压扁成两根香肠 -->
-        <param name="g2_theta_0" value="30.0" />
-    </node>
-
     <arg name="sim_car" default="true" />
 
     <node pkg="odom_visualization" name="odom_visualization_car" type="odom_visualization_car" output="screen" if="$(arg sim_car)">
