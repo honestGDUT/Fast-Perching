@@ -11,6 +11,7 @@ find_package(catkin REQUIRED COMPONENTS
   visualization_msgs
   tf
   pose_utils
+  quadrotor_msgs
   Eigen3 REQUIRED
 )
 
@@ -53,5 +54,17 @@ target_link_libraries(odom_visualization_plate
 )
 
 add_dependencies(odom_visualization_plate
+  ${catkin_EXPORTED_TARGETS}
+)
+
+add_executable(odom_visualization_car src/odom_visualization_car.cpp)
+
+target_link_libraries(odom_visualization_car
+   ${catkin_LIBRARIES}
+   ${ARMADILLO_LIBRARIES}
+   pose_utils
+)
+
+add_dependencies(odom_visualization_car
   ${catkin_EXPORTED_TARGETS}
 )

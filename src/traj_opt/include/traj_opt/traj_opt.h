@@ -1,6 +1,5 @@
 #pragma once
 #include <ros/ros.h>
-
 #include <mutex>
 
 #include <geometry_msgs/PointStamped.h>
@@ -10,9 +9,13 @@
 #include <thread>
 #include <vis_utils/vis_utils.hpp>
 
+#include <functional>
+
 #include "minco.hpp"
 
 namespace traj_opt {
+
+using TargetStateFunc = std::function<void(double, Eigen::Vector3d&, Eigen::Vector3d&, Eigen::Vector3d&, double&)>;
 
 class TrajOpt {
  public:
@@ -28,6 +31,14 @@ class TrajOpt {
   double rhoP_, rhoV_, rhoA_;
   double rhoThrust_, rhoOmega_;
   double rhoPerchingCollision_;
+  
+  // cone safety envelope penalty
+  double rhoCone_ = 0.0;
+  double cone_theta_ = 0.5235987756; // 30 deg
+  double cone_r0_ = 0.5;
+  double logistic_k_ = 2.0;
+  double logistic_d_th_ = 3.0;
+
     // perception (image-space) penalty
     bool use_perception_ = false;
     double rhoPerception_ = 0.0;
@@ -71,14 +82,18 @@ class TrajOpt {
   ros::Time last_vis_perception_stamp_;
 
  public:
+  TargetStateFunc target_state_func_;
+  Eigen::Vector3d perching_axis_;
+  double perching_theta_;
+
   TrajOpt(ros::NodeHandle& nh);
   ~TrajOpt() {}
 
   int optimize(const double& delta = 1e-4);
   bool generate_traj(const Eigen::MatrixXd& iniState,
-                     const Eigen::Vector3d& car_p,
-                     const Eigen::Vector3d& car_v,
-                     const Eigen::Quaterniond& land_q,
+                     const TargetStateFunc& target_state_func,
+                     const Eigen::Vector3d& perching_axis,
+                     const double& perching_theta,
                      const int& N,
                      Trajectory& traj, 
                      const double& t_replan = -1.0);
@@ -94,6 +109,7 @@ class TrajOpt {
   double dbg_cost_omega_yaw_ = 0.0;
   double dbg_cost_perception_ = 0.0;
   double dbg_cost_perching_ = 0.0;
+  double dbg_cost_cone_ = 0.0;
 
   bool grad_cost_v(const Eigen::Vector3d& v,
                    Eigen::Vector3d& gradv,
@@ -111,16 +127,23 @@ class TrajOpt {
                            Eigen::Vector3d& grada,
                            Eigen::Vector3d& gradj,
                            double& cost);
-  bool grad_cost_floor(const Eigen::Vector3d& p,
+  bool grad_cost_floor(const Eigen::Vector3d& tail_q_v, const Eigen::Vector3d& p,
                        Eigen::Vector3d& gradp,
                        double& costp);
-  bool grad_cost_perching_collision(const Eigen::Vector3d& pos,
+  bool grad_cost_perching_collision(const Eigen::Vector3d& tail_q_v, const Eigen::Vector3d& pos,
                                     const Eigen::Vector3d& acc,
                                     const Eigen::Vector3d& car_p,
                                     Eigen::Vector3d& gradp,
                                     Eigen::Vector3d& grada,
                                     Eigen::Vector3d& grad_car_p,
                                     double& cost);
+
+  bool grad_cost_glide_cone(const Eigen::Vector3d& tail_q_v, 
+                            const Eigen::Vector3d& pos,
+                            const Eigen::Vector3d& car_p,
+                            Eigen::Vector3d& gradp,
+                            Eigen::Vector3d& grad_car_p,
+                            double& cost);
 
     bool grad_cost_perception(const Eigen::Vector3d& pos,
                                                         const Eigen::Vector3d& acc,
@@ -129,7 +152,7 @@ class TrajOpt {
                                                         Eigen::Vector3d& grada,
                                                         Eigen::Vector3d& grad_car_p,
                                                         double& cost);
-  bool check_collilsion(const Eigen::Vector3d& pos,
+  bool check_collilsion(const Eigen::Vector3d& tail_q_v, const Eigen::Vector3d& pos,
                         const Eigen::Vector3d& acc,
                         const Eigen::Vector3d& car_p);
 
@@ -193,6 +216,14 @@ class TrajOpt {
       floor_R_hover_ = floor_R_hover;
       floor_slope_ = floor_slope;
       floor_z_flight_ = floor_z_flight;
+  }
+
+  void updateConeParams(double rhoCone, double cone_theta, double cone_r0, double logistic_k, double logistic_d_th) {
+      rhoCone_ = rhoCone;
+      cone_theta_ = cone_theta;
+      cone_r0_ = cone_r0;
+      logistic_k_ = logistic_k;
+      logistic_d_th_ = logistic_d_th;
   }
 
   void setPauseDebug(bool pause) {

@@ -1,40 +1,46 @@
 <launch>
   <!--
-    UGV 曲线巡航 + 返航控制
-    速度模式:
-      - circle: 圆周运动
-      - s_curve: 正弦曲线(S形)运动
-    运行中可切换:
-      rostopic pub /ugv_0/speed_mode std_msgs/String "data: 's_curve'" -1
-      rostopic pub /ugv_0/return_home std_msgs/Empty "{}" -1
+    UGV Ackermann 曲线控制 (等效于 ackermann_sim 机制)
+    外部启动/停止指令:
+      rostopic pub /move_ugv_curve/start std_msgs/Empty "{}" -1
+      rostopic pub /move_ugv_curve/stop std_msgs/Empty "{}" -1
   -->
-  <!-- 基本参数 -->
-  <arg name="speed_mode" default="circle" />
-  <arg name="cruise_speed" default="1.5" />
-  <arg name="turn_radius" default="3.0" />
-  <arg name="s_curve_period" default="10.0" />
+
+  <arg name="init_x" default="0.0" />
+  <arg name="init_y" default="0.0" />
+  <arg name="wheelbase" default="0.5" />
+  <arg name="max_speed" default="1.0" />
   
-  <!-- return home 参数 -->
-  <arg name="home_kp" default="0.8" />
-  <arg name="home_ka" default="1.6" />
-  <arg name="max_home_speed" default="0.9" />
-  <arg name="max_home_w" default="0.8" />
-  <arg name="home_reached_tol" default="0.4" />
+  <arg name="use_curve" default="true" />
+  <arg name="curve_type" default="straight_line" /> <!-- '8_figure', 's_curve', 'straight_line' -->
+  <arg name="curve_center_x" default="6.0" />
+  <arg name="curve_center_y" default="0.0" />
+  
+  <arg name="g2_r_arc" default="2.0" />
+  <arg name="g2_theta_0" default="30.0" />
+  <arg name="g2_L_c" default="2.0" />
+  
+  <arg name="kp" default="1.5" />
+  <arg name="ki" default="0.05" />
+  <arg name="kd" default="0.1" />
 
-  <node pkg="planning"
-        type="move_ugv_curve.py"
-        name="move_ugv_curve"
-        output="screen">
-
-    <param name="speed_mode" value="$(arg speed_mode)" />
-    <param name="cruise_speed" value="$(arg cruise_speed)" />
-    <param name="turn_radius" value="$(arg turn_radius)" />
-    <param name="s_curve_period" value="$(arg s_curve_period)" />
-
-    <param name="home_kp" value="$(arg home_kp)" />
-    <param name="home_ka" value="$(arg home_ka)" />
-    <param name="max_home_speed" value="$(arg max_home_speed)" />
-    <param name="max_home_w" value="$(arg max_home_w)" />
-    <param name="home_reached_tol" value="$(arg home_reached_tol)" />
+  <node pkg="planning" type="move_ugv_curve.py" name="move_ugv_curve" output="screen">
+    <param name="init_x" value="$(arg init_x)" />
+    <param name="init_y" value="$(arg init_y)" />
+    <param name="wheelbase" value="$(arg wheelbase)" />
+    <param name="max_speed" value="$(arg max_speed)" />
+    
+    <param name="use_curve" value="$(arg use_curve)" />
+    <param name="curve_type" value="$(arg curve_type)" />
+    <param name="curve_center_x" value="$(arg curve_center_x)" />
+    <param name="curve_center_y" value="$(arg curve_center_y)" />
+    
+    <param name="g2_r_arc" value="$(arg g2_r_arc)" />
+    <param name="g2_theta_0" value="$(arg g2_theta_0)" />
+    <param name="g2_L_c" value="$(arg g2_L_c)" />
+    
+    <param name="kp" value="$(arg kp)" />
+    <param name="ki" value="$(arg ki)" />
+    <param name="kd" value="$(arg kd)" />
   </node>
 </launch>

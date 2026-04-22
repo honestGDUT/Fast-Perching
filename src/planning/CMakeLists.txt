@@ -35,6 +35,9 @@ include_directories(
 # planning node
 add_library(${PROJECT_NAME}_nodelet
 src/${PROJECT_NAME}_nodelet.cpp
+src/ackerman_predictor.cpp
+src/target_platform.cpp
+src/ackermann_parser.cpp
 )
 
 target_link_libraries(${PROJECT_NAME}_nodelet

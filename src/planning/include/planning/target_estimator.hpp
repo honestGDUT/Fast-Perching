@@ -9,6 +9,7 @@
 #include <tf2_ros/transform_listener.h>
 #include <tf2_geometry_msgs/tf2_geometry_msgs.h>
 #include <tf2_eigen/tf2_eigen.h>
+#include "planning/ackermann_parser.h"
 
 namespace planning {
 
@@ -19,21 +20,22 @@ class TargetEstimator {
 
     int uav_id = 1;
     nh_.param("uav_id", uav_id, 1);
-    std::string detection_topic = "/uav" + std::to_string(uav_id) + "/object_detection/landpad_det_map";
-    
+    std::string detection_topic = "/uav" + std::to_string(uav_id) + "/object_detection/landpad_det_map";                                                                      
     aruco_sub_ = nh_.subscribe<geometry_msgs::PoseStamped>(
-        detection_topic, 10, &TargetEstimator::arucoCallback, this, ros::TransportHints().tcpNoDelay());
+        detection_topic, 10, &TargetEstimator::arucoCallback, this, ros::TransportHints().tcpNoDelay());                                                                          
         
-    target_odom_sub_ = nh_.subscribe<nav_msgs::Odometry>(
-        "/ugv_0/odom", 10, &TargetEstimator::odomCallback, this, ros::TransportHints().tcpNoDelay());
-    
-    target_vel_sub_ = nh_.subscribe<geometry_msgs::Twist>(
-        "/ugv_0/vel", 10, &TargetEstimator::velCallback, this, ros::TransportHints().tcpNoDelay());
-    
-    ROS_WARN("[TargetEstimator] Subscribing to /ugv_0/odom and /ugv_0/vel");
+    std::string target_odom_topic;
+    nh_.param<std::string>("target_odom_topic", target_odom_topic, "/drone0/planning/target_odom");
+    std::string target_vel_topic;
+    nh_.param<std::string>("target_vel_topic", target_vel_topic, "/ugv_0/vel");
 
+    target_odom_sub_ = nh_.subscribe<nav_msgs::Odometry>(
+        target_odom_topic, 10, &TargetEstimator::odomCallback, this, ros::TransportHints().tcpNoDelay());                                                        
+    target_vel_sub_ = nh_.subscribe<geometry_msgs::Twist>(
+        target_vel_topic, 10, &TargetEstimator::velCallback, this, ros::TransportHints().tcpNoDelay());                                                                           
+    ROS_WARN("[TargetEstimator] Subscribing to %s and %s", target_odom_topic.c_str(), target_vel_topic.c_str());                                                                             
     ekf_debug_pub_ = nh_.advertise<nav_msgs::Odometry>("/target_ekf_odom", 10);
-    corrected_odom_pub_ = nh_.advertise<nav_msgs::Odometry>("/ugv_0/odom_corrected", 10);
+    corrected_odom_pub_ = nh_.advertise<nav_msgs::Odometry>("/drone0/planning/target_odom_corrected", 10);
     debug_timer_ = nh_.createTimer(ros::Duration(0.05), &TargetEstimator::debugCallback, this);
 
     // EKF Initialization
@@ -42,6 +44,9 @@ class TargetEstimator {
     gps_p_.setZero();
     gps_v_.setZero();
     offset_p_.setZero();
+
+    nh_.param("ugv_z_offset", ugv_z_offset_, 1.97); // 默认1.97，建议launch中覆盖
+    nh_.param("ugv_x_offset", ugv_x_offset_, 0.0);  // 默认0.0，建议launch中覆盖
   }
 
   // Get current estimated state propagated to 'now'
@@ -65,8 +70,20 @@ class TargetEstimator {
     return true;
   }
 
+  // 获取带完整阿克曼运动学的数据供预测和多项式规划使用
+  bool getAckermannState(AckermannState& state) {
+    if (!initialized_ || !ack_parser_.isInitialized()) return false;
+    // 原汁原味抛出包含 yaw delta a 的原始仿真物理状态
+    state = ack_parser_.getAckermannState();
+    
+    // (可选)这里也可以拿上面 EKF 修正后的位置 state.pos = x_.head(3); 来覆盖里程计自身漂移
+    // 目前保持原味里程计
+    return true;
+  }
+
  private:
   ros::NodeHandle nh_;
+  AckermannParser ack_parser_; // 内置 parser
   ros::Subscriber aruco_sub_;
   ros::Subscriber target_odom_sub_;
   ros::Subscriber target_vel_sub_;
@@ -94,6 +111,9 @@ class TargetEstimator {
   Eigen::Vector3d offset_p_; // Vision - GPS offset
   Eigen::Quaterniond last_odom_q_ = Eigen::Quaterniond::Identity();
   bool has_gps_ = false;
+
+  double ugv_z_offset_ = 1.97;
+  double ugv_x_offset_ = 0.0;
 
   void initEKF() {
       x_ = Eigen::VectorXd::Zero(6);
@@ -189,6 +209,9 @@ class TargetEstimator {
   void odomCallback(const nav_msgs::OdometryConstPtr& msg) {
     ROS_INFO_ONCE("[TargetEstimator] Entered odomCallback! Msg frame: %s", msg->header.frame_id.c_str());
     
+    // Extract valid states from python sim via parser
+    ack_parser_.processOdom(msg);
+    
     // Publish corrected odom (original x - 0.6)
     nav_msgs::Odometry corrected_msg = *msg;
     corrected_msg.pose.pose.position.x -= 0.6;
@@ -196,11 +219,21 @@ class TargetEstimator {
 
     // GPS/Odom Raw Data
     // NOTE: Preserving user's X offset manual fix
-    Eigen::Vector3d raw_p(msg->pose.pose.position.x, msg->pose.pose.position.y, msg->pose.pose.position.z + 1.97);
+    double yaw = 0.0;
+    const auto& q_msg = msg->pose.pose.orientation;
+    double qw = q_msg.w, qx = q_msg.x, qy = q_msg.y, qz = q_msg.z;
+    // 四元数转欧拉角
+    double siny_cosp = 2.0 * (qw * qz + qx * qy);
+    double cosy_cosp = 1.0 - 2.0 * (qy * qy + qz * qz);
+    yaw = std::atan2(siny_cosp, cosy_cosp);
+    // 应用x轴和z轴偏移
+    double px = msg->pose.pose.position.x + ugv_x_offset_ * std::cos(yaw);
+    double py = msg->pose.pose.position.y + ugv_x_offset_ * std::sin(yaw);
+    double pz = msg->pose.pose.position.z + ugv_z_offset_;
+    Eigen::Vector3d raw_p(px, py, pz);
     
     Eigen::Vector3d raw_v_body(msg->twist.twist.linear.x, msg->twist.twist.linear.y, msg->twist.twist.linear.z);
-    Eigen::Quaterniond q(msg->pose.pose.orientation.w, msg->pose.pose.orientation.x, 
-                         msg->pose.pose.orientation.y, msg->pose.pose.orientation.z);
+    Eigen::Quaterniond q(qw, qx, qy, qz);
     // Eigen::Vector3d raw_v_world = q * raw_v_body;
 
     gps_p_ = raw_p;

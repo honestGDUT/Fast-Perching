@@ -48,11 +48,10 @@ static inline void dbgPrintOncePerSecPerception(const std::string& tag,
                                   << " thrust_norm=" << thrust_norm);
 }
 
-static Eigen::Vector3d car_p_, car_v_;
-static Eigen::Vector3d tail_q_v_;
+
 static Eigen::Vector3d g_(0, 0, -9.8);
-static Eigen::Vector3d land_v_;
-static Eigen::Vector3d v_t_x_, v_t_y_;
+
+
 static Trajectory init_traj_;
 static double init_tail_f_;
 static Eigen::Vector2d init_vt_;
@@ -194,10 +193,34 @@ static void addLayerThrust(const double& f,
   grad_f = thrust_half_ * cos(f) * grad_thrust;
   // grad_f = grad_thrust;
 }
-static void forwardTailV(const Eigen::Ref<const Eigen::Vector2d>& xy,
-                         Eigen::Ref<Eigen::Vector3d> tailV) {
-  tailV = land_v_ + xy.x() * v_t_x_ + xy.y() * v_t_y_;
+static inline void evalDynamicTarget(const Eigen::Vector3d& car_vel, double car_yaw, 
+    const Eigen::Vector3d& perching_axis, double perching_theta, double v_plus,
+    Eigen::Vector3d& d_tail, Eigen::Vector3d& d_land_v, Eigen::Vector3d& d_v_x, Eigen::Vector3d& d_v_y) {
+  Eigen::Quaterniond target_q(Eigen::AngleAxisd(car_yaw, Eigen::Vector3d::UnitZ()));
+  Eigen::Vector3d axis = perching_axis.normalized();
+  double theta = perching_theta * 0.5;
+  Eigen::Quaterniond land_q = target_q * Eigen::Quaterniond(cos(theta), axis.x()*sin(theta), axis.y()*sin(theta), axis.z()*sin(theta));
+  
+  Eigen::MatrixXd R = land_q.toRotationMatrix();
+  d_tail = R.col(2);
+  d_land_v = car_vel - d_tail * v_plus;
+  d_v_x = d_tail.cross(Eigen::Vector3d(0, 0, 1));
+  if (d_v_x.squaredNorm() == 0) d_v_x = d_tail.cross(Eigen::Vector3d(0, 1, 0));
+  d_v_x.normalize();
+  d_v_y = d_tail.cross(d_v_x);
+  d_v_y.normalize();
 }
+
+static inline void evalDynamicTargetOrientation(double car_yaw, const Eigen::Vector3d& perching_axis, double perching_theta, Eigen::Vector3d& d_tail) {
+  Eigen::Quaterniond target_q(Eigen::AngleAxisd(car_yaw, Eigen::Vector3d::UnitZ()));
+  Eigen::Vector3d axis = perching_axis.normalized();
+  double theta = perching_theta * 0.5;
+  Eigen::Quaterniond land_q = target_q * Eigen::Quaterniond(cos(theta), axis.x()*sin(theta), axis.y()*sin(theta), axis.z()*sin(theta));
+  Eigen::MatrixXd R = land_q.toRotationMatrix();
+  d_tail = R.col(2);
+}
+
+
 
 // !SECTION variables transformation and gradient transmission
 
@@ -219,13 +242,35 @@ static inline double objectiveFunc(void* ptrObj,
   Eigen::Map<Eigen::Vector2d> grad_vt(grad + obj.dim_t_ + 3 * obj.dim_p_ + 1);
 
   double dT = expC2(t);
+  double T = obj.N_ * dT;
+  Eigen::Vector3d car_pos, car_vel, car_acc;
+  double car_yaw;
+  obj.target_state_func_(T, car_pos, car_vel, car_acc, car_yaw);
+
+  Eigen::Vector3d dyn_tail_q_v, dyn_v_t_x, dyn_v_t_y;
+  Eigen::Quaterniond target_q(Eigen::AngleAxisd(car_yaw, Eigen::Vector3d::UnitZ()));
+  Eigen::Vector3d axis = obj.perching_axis_.normalized();
+  double theta = obj.perching_theta_ * 0.5;
+  Eigen::Quaterniond land_q = target_q * Eigen::Quaterniond(cos(theta), axis.x()*sin(theta), axis.y()*sin(theta), axis.z()*sin(theta));
+  q2v(land_q, dyn_tail_q_v);
+  
+  Eigen::Vector3d dyn_land_v = car_vel - dyn_tail_q_v * obj.v_plus_;
+  
+  dyn_v_t_x = dyn_tail_q_v.cross(Eigen::Vector3d(0, 0, 1));
+  if (dyn_v_t_x.squaredNorm() == 0) {
+      dyn_v_t_x = dyn_tail_q_v.cross(Eigen::Vector3d(0, 1, 0));
+  }
+  dyn_v_t_x.normalize();
+  dyn_v_t_y = dyn_tail_q_v.cross(dyn_v_t_x);
+  dyn_v_t_y.normalize();
+
   Eigen::Vector3d tailV, grad_tailV;
-  forwardTailV(vt, tailV);
+  tailV = dyn_land_v + vt.x() * dyn_v_t_x + vt.y() * dyn_v_t_y;
 
   Eigen::MatrixXd tailS(3, 4);
-  tailS.col(0) = car_p_ + car_v_ * obj.N_ * dT + tail_q_v_ * obj.robot_l_;
+  tailS.col(0) = car_pos + dyn_tail_q_v * obj.robot_l_;
   tailS.col(1) = tailV;
-  tailS.col(2) = forward_thrust(tail_f) * tail_q_v_ + g_;
+  tailS.col(2) = forward_thrust(tail_f) * dyn_tail_q_v + g_;
   tailS.col(3).setZero();
 
   auto tic = std::chrono::steady_clock::now();
@@ -260,14 +305,37 @@ static inline double objectiveFunc(void* ptrObj,
   tictoc_innerloop_ += (toc - tic).count();
   // std::cout << "cost of penalty: " << cost - cost_with_only_energy << std::endl;
 
-  obj.mincoOpt_.gdT += obj.mincoOpt_.gdTail.col(0).dot(obj.N_ * car_v_);
+  double epsT = 1e-5;
+  Eigen::Vector3d p2, v2, a2;
+  double y2;
+  obj.target_state_func_(T + epsT, p2, v2, a2, y2);
+  Eigen::Quaterniond target_q2(Eigen::AngleAxisd(y2, Eigen::Vector3d::UnitZ()));
+  Eigen::Quaterniond land_q2 = target_q2 * Eigen::Quaterniond(cos(theta), axis.x()*sin(theta), axis.y()*sin(theta), axis.z()*sin(theta));
+  Eigen::Vector3d dyn_tail_q_v2;
+  q2v(land_q2, dyn_tail_q_v2);
+  Eigen::Vector3d dyn_land_v2 = v2 - dyn_tail_q_v2 * obj.v_plus_;
+  Eigen::Vector3d dyn_v_t_x2 = dyn_tail_q_v2.cross(Eigen::Vector3d(0, 0, 1));
+  if (dyn_v_t_x2.squaredNorm() == 0) dyn_v_t_x2 = dyn_tail_q_v2.cross(Eigen::Vector3d(0, 1, 0));
+  dyn_v_t_x2.normalize();
+  Eigen::Vector3d dyn_v_t_y2 = dyn_tail_q_v2.cross(dyn_v_t_x2);
+  dyn_v_t_y2.normalize();
+  Eigen::Vector3d tailV2 = dyn_land_v2 + vt.x() * dyn_v_t_x2 + vt.y() * dyn_v_t_y2;
+
+  Eigen::Vector3d dP_dT = (p2 + dyn_tail_q_v2 * obj.robot_l_ - tailS.col(0)) / epsT;
+  Eigen::Vector3d dV_dT = (tailV2 - tailV) / epsT;
+  Eigen::Vector3d dA_dT = ((forward_thrust(tail_f) * dyn_tail_q_v2 + g_) - tailS.col(2)) / epsT;
+
+  obj.mincoOpt_.gdT += obj.mincoOpt_.gdTail.col(0).dot(dP_dT * obj.N_);
+  obj.mincoOpt_.gdT += obj.mincoOpt_.gdTail.col(1).dot(dV_dT * obj.N_);
+  obj.mincoOpt_.gdT += obj.mincoOpt_.gdTail.col(2).dot(dA_dT * obj.N_);
+
   grad_tailV = obj.mincoOpt_.gdTail.col(1);
-  double grad_thrust = obj.mincoOpt_.gdTail.col(2).dot(tail_q_v_);
+  double grad_thrust = obj.mincoOpt_.gdTail.col(2).dot(dyn_tail_q_v);
   addLayerThrust(tail_f, grad_thrust, grad_f);
 
   if (obj.rhoVt_ > -1) {
-    grad_vt.x() = grad_tailV.dot(v_t_x_);
-    grad_vt.y() = grad_tailV.dot(v_t_y_);
+    grad_vt.x() = grad_tailV.dot(dyn_v_t_x);
+    grad_vt.y() = grad_tailV.dot(dyn_v_t_y);
     double vt_sqr = vt.squaredNorm();
     cost += obj.rhoVt_ * vt_sqr;
     grad_vt += obj.rhoVt_ * 2 * vt;
@@ -301,13 +369,18 @@ static inline int earlyExit(void* ptrObj,
 
     double dT = expC2(t);
     double T = obj.N_ * dT;
-    Eigen::Vector3d tailV;
-    forwardTailV(vt, tailV);
+    Eigen::Vector3d car_pos, car_vel, car_acc;
+    double car_yaw;
+    obj.target_state_func_(T, car_pos, car_vel, car_acc, car_yaw);
+
+    Eigen::Vector3d dyn_tail_q_v, dyn_land_v, dyn_v_t_x, dyn_v_t_y;
+    evalDynamicTarget(car_vel, car_yaw, obj.perching_axis_, obj.perching_theta_, obj.v_plus_, dyn_tail_q_v, dyn_land_v, dyn_v_t_x, dyn_v_t_y);
+    Eigen::Vector3d tailV = dyn_land_v + vt.x() * dyn_v_t_x + vt.y() * dyn_v_t_y;
 
     Eigen::MatrixXd tailS(3, 4);
-    tailS.col(0) = car_p_ + car_v_ * T + tail_q_v_ * obj.robot_l_;
+    tailS.col(0) = car_pos + dyn_tail_q_v * obj.robot_l_;
     tailS.col(1) = tailV;
-    tailS.col(2) = forward_thrust(tail_f) * tail_q_v_ + g_;
+    tailS.col(2) = forward_thrust(tail_f) * dyn_tail_q_v + g_;
     tailS.col(3).setZero();
 
     obj.mincoOpt_.generate(obj.initS_, tailS, P, dT);
@@ -388,12 +461,15 @@ static double getMaxOmega(Trajectory& traj) {
 }
 
 bool TrajOpt::generate_traj(const Eigen::MatrixXd& iniState,
-                            const Eigen::Vector3d& car_p,
-                            const Eigen::Vector3d& car_v,
-                            const Eigen::Quaterniond& land_q,
+                            const TargetStateFunc& target_state_func,
+                            const Eigen::Vector3d& perching_axis,
+                            const double& perching_theta,
                             const int& N,
                             Trajectory& traj,
                             const double& t_replan) {
+  target_state_func_ = target_state_func;
+  perching_axis_ = perching_axis;
+  perching_theta_ = perching_theta;
   N_ = N;
   dim_t_ = 1;
   dim_p_ = N_ - 1;
@@ -402,27 +478,9 @@ bool TrajOpt::generate_traj(const Eigen::MatrixXd& iniState,
   Eigen::Map<Eigen::MatrixXd> P(x_ + dim_t_, 3, dim_p_);
   double& tail_f = x_[dim_t_ + 3 * dim_p_];
   Eigen::Map<Eigen::Vector2d> vt(x_ + dim_t_ + 3 * dim_p_ + 1);
-  car_p_ = car_p;
-  car_v_ = car_v;
-  // std::cout << "land_q: "
-  //           << land_q.w() << ","
-  //           << land_q.x() << ","
-  //           << land_q.y() << ","
-  //           << land_q.z() << "," << std::endl;
-  q2v(land_q, tail_q_v_);
+  
   thrust_middle_ = (thrust_max_ + thrust_min_) / 2;
   thrust_half_ = (thrust_max_ - thrust_min_) / 2;
-
-  land_v_ = car_v - tail_q_v_ * v_plus_;
-  // std::cout << "tail_q_v_: " << tail_q_v_.transpose() << std::endl;
-
-  v_t_x_ = tail_q_v_.cross(Eigen::Vector3d(0, 0, 1));
-  if (v_t_x_.squaredNorm() == 0) {
-    v_t_x_ = tail_q_v_.cross(Eigen::Vector3d(0, 1, 0));
-  }
-  v_t_x_.normalize();
-  v_t_y_ = tail_q_v_.cross(v_t_x_);
-  v_t_y_.normalize();
 
   vt.setConstant(0.0);
 
@@ -447,16 +505,26 @@ bool TrajOpt::generate_traj(const Eigen::MatrixXd& iniState,
   } else {
     Eigen::MatrixXd bvp_i = initS_;
     Eigen::MatrixXd bvp_f(3, 4);
-    bvp_f.col(0) = car_p_;
-    bvp_f.col(1) = car_v_;
-    bvp_f.col(2) = forward_thrust(tail_f) * tail_q_v_ + g_;
-    bvp_f.col(3).setZero();
-    double T_bvp = (bvp_f.col(0) - bvp_i.col(0)).norm() / vmax_;
+    
+    Eigen::Vector3d car_pos0, car_vel0, car_acc0;
+    double car_yaw0;
+    target_state_func_(0.0, car_pos0, car_vel0, car_acc0, car_yaw0);
+    double T_bvp = (car_pos0 - bvp_i.col(0)).norm() / vmax_;
+
     CoefficientMat coeffMat;
     double max_omega = 0;
     do {
       T_bvp += 1.0;
-      bvp_f.col(0) = car_p_ + car_v_ * T_bvp;
+      Eigen::Vector3d car_pos, car_vel, car_acc;
+      double car_yaw;
+      target_state_func_(T_bvp, car_pos, car_vel, car_acc, car_yaw);
+      Eigen::Vector3d dyn_tail_q_v;
+      evalDynamicTargetOrientation(car_yaw, perching_axis_, perching_theta_, dyn_tail_q_v);
+      bvp_f.col(0) = car_pos;
+      bvp_f.col(1) = car_vel;
+      bvp_f.col(2) = forward_thrust(tail_f) * dyn_tail_q_v + g_;
+      bvp_f.col(3).setZero();
+      
       bvp(T_bvp, bvp_i, bvp_f, coeffMat);
       std::vector<double> durs{T_bvp};
       std::vector<CoefficientMat> coeffs{coeffMat};
@@ -523,6 +591,7 @@ bool TrajOpt::generate_traj(const Eigen::MatrixXd& iniState,
   std::cout << " Omega Yaw: " << dbg_cost_omega_yaw_ << std::endl;
   std::cout << " Perception: " << dbg_cost_perception_ << std::endl;
   std::cout << " Perching: " << dbg_cost_perching_ << std::endl;
+  std::cout << " Cone Envelope: " << dbg_cost_cone_ << std::endl;
   std::cout << "---------------------------------------" << std::endl;
   // std::cout << "\033[32m>iter times: " << iter_times_ << "\033[0m" << std::endl;
   if (pause_debug_) {
@@ -534,12 +603,18 @@ bool TrajOpt::generate_traj(const Eigen::MatrixXd& iniState,
   }
   double dT = expC2(t);
   double T = N_ * dT;
-  Eigen::Vector3d tailV;
-  forwardTailV(vt, tailV);
+  Eigen::Vector3d car_pos, car_vel, car_acc;
+  double car_yaw;
+  target_state_func_(T, car_pos, car_vel, car_acc, car_yaw);
+
+  Eigen::Vector3d dyn_tail_q_v, dyn_land_v, dyn_v_t_x, dyn_v_t_y;
+  evalDynamicTarget(car_vel, car_yaw, perching_axis_, perching_theta_, v_plus_, dyn_tail_q_v, dyn_land_v, dyn_v_t_x, dyn_v_t_y);
+  Eigen::Vector3d tailV = dyn_land_v + vt.x() * dyn_v_t_x + vt.y() * dyn_v_t_y;
+
   Eigen::MatrixXd tailS(3, 4);
-  tailS.col(0) = car_p_ + car_v_ * T + tail_q_v_ * robot_l_;
+  tailS.col(0) = car_pos + dyn_tail_q_v * robot_l_;
   tailS.col(1) = tailV;
-  tailS.col(2) = forward_thrust(tail_f) * tail_q_v_ + g_;
+  tailS.col(2) = forward_thrust(tail_f) * dyn_tail_q_v + g_;
   tailS.col(3).setZero();
   // std::cout << "tail thrust: " << forward_thrust(tail_f) << std::endl;
   // std::cout << tailS << std::endl;
@@ -566,6 +641,7 @@ void TrajOpt::addTimeIntPenalty(double& cost) {
   dbg_cost_omega_yaw_ = 0.0;
   dbg_cost_perception_ = 0.0;
   dbg_cost_perching_ = 0.0;
+  dbg_cost_cone_ = 0.0;
   
   Eigen::Vector3d pos, vel, acc, jer, snp;
   Eigen::Vector3d grad_tmp, grad_tmp2, grad_tmp3, grad_p, grad_v, grad_a, grad_j;
@@ -635,10 +711,14 @@ void TrajOpt::addTimeIntPenalty(double& cost) {
       };
 
       double dur2now = (i + alpha) * mincoOpt_.t(1);
-      Eigen::Vector3d car_p = car_p_ + car_v_ * dur2now;
+      Eigen::Vector3d car_p, car_vel, car_a;
+      double car_yaw;
+      target_state_func_(dur2now, car_p, car_vel, car_a, car_yaw);
+      Eigen::Vector3d t_tail_q_v;
+      evalDynamicTargetOrientation(car_yaw, perching_axis_, perching_theta_, t_tail_q_v);
 
       double grad_car_t_floor = 0.0;
-      if (grad_cost_floor(pos, grad_tmp, cost_tmp)) {
+      if (grad_cost_floor(t_tail_q_v, pos, grad_tmp, cost_tmp)) {
         grad_p += grad_tmp;
         cost_inner += cost_tmp;
         dbg_cost_floor_ += omg * step * cost_tmp;
@@ -703,18 +783,29 @@ void TrajOpt::addTimeIntPenalty(double& cost) {
         }
       }
 
-      if (grad_cost_perching_collision(pos, acc, car_p,
-                                       grad_tmp, grad_tmp2, grad_tmp3,
-                                       cost_tmp)) {
-        grad_p += grad_tmp;
-        grad_a += grad_tmp2;
-        cost_inner += cost_tmp;
-        dbg_cost_perching_ += omg * step * cost_tmp;
-        dbgCostCheck("perching_collision.cost_tmp", cost_tmp);
-      }
-      double grad_car_t = grad_tmp3.dot(car_v_) + grad_car_t_floor;
+        if (grad_cost_perching_collision(t_tail_q_v, pos, acc, car_p,
+                                         grad_tmp, grad_tmp2, grad_tmp3,
+                                         cost_tmp)) {
+          grad_p += grad_tmp;
+          grad_a += grad_tmp2;
+          cost_inner += cost_tmp;
+          dbg_cost_perching_ += omg * step * cost_tmp;
+          dbgCostCheck("perching_collision.cost_tmp", cost_tmp);
+        }
 
-      gradViola_c = beta0 * grad_p.transpose();
+        if (rhoCone_ > 0.0) {
+          Eigen::Vector3d grad_p_cone, grad_car_cone;
+          double cost_cone;
+          if (grad_cost_glide_cone(t_tail_q_v, pos, car_p, grad_p_cone, grad_car_cone, cost_cone)) {
+              grad_p += grad_p_cone;
+              cost_inner += cost_cone;
+              // accumulate cost for display or debug
+              dbg_cost_cone_ += omg * step * cost_cone;
+          }
+          // grad_tmp3 += grad_car_cone; (only if adding grad_car into trajectory time cost)
+        }
+
+        double grad_car_t = grad_tmp3.dot(car_vel) + grad_car_t_floor;      gradViola_c = beta0 * grad_p.transpose();
       gradViola_t = grad_p.transpose() * vel;
       gradViola_c += beta1 * grad_v.transpose();
       gradViola_t += grad_v.transpose() * acc;
@@ -759,6 +850,13 @@ TrajOpt::TrajOpt(ros::NodeHandle& nh) {
   nh.getParam("rhoOmega", rhoOmega_);
   nh.getParam("rhoPerchingCollision", rhoPerchingCollision_);
   nh.getParam("pause_debug", pause_debug_);
+
+  // cone safety envelope params
+  nh.param("rhoCone", rhoCone_, 0.0);
+  nh.param("cone_theta", cone_theta_, 0.5235987756);
+  nh.param("cone_r0", cone_r0_, 0.5);
+  nh.param("logistic_k", logistic_k_, 2.0);
+  nh.param("logistic_d_th", logistic_d_th_, 3.0);
 
   // perception params (optional)
   nh.param("use_perception", use_perception_, false);
@@ -1265,7 +1363,7 @@ bool TrajOpt::grad_cost_omega_yaw(const Eigen::Vector3d& a,
   return false;
 }
 
-bool TrajOpt::grad_cost_floor(const Eigen::Vector3d& p,
+bool TrajOpt::grad_cost_floor(const Eigen::Vector3d& tail_q_v, const Eigen::Vector3d& p,
                               Eigen::Vector3d& gradp,
                               double& costp) {
   static double z_floor = 0.4;
@@ -1293,7 +1391,7 @@ bool TrajOpt::grad_cost_floor(const Eigen::Vector3d& p,
 //               2xy, 1-2x^2,  2xw]
 // B^T R^T = [1-a^2/(1+c),   -ab/(1+c), -a;
 //              -ab/(1+c), 1-b^2/(1+c), -b]
-bool TrajOpt::grad_cost_perching_collision(const Eigen::Vector3d& pos,
+bool TrajOpt::grad_cost_perching_collision(const Eigen::Vector3d& tail_q_v, const Eigen::Vector3d& pos,
                                            const Eigen::Vector3d& acc,
                                            const Eigen::Vector3d& car_p,
                                            Eigen::Vector3d& gradp,
@@ -1315,7 +1413,7 @@ bool TrajOpt::grad_cost_perching_collision(const Eigen::Vector3d& pos,
   Eigen::Vector3d gradp_dist = grad_dist * 2 * (car_p - pos);
   Eigen::Vector3d grad_carp_dist = -gradp_dist;
 
-  Eigen::Vector3d a_i = -tail_q_v_;
+  Eigen::Vector3d a_i = -tail_q_v;
   double b_i = a_i.dot(car_p);
 
   Eigen::Vector3d thrust_f = acc - g_;
@@ -1400,7 +1498,7 @@ bool TrajOpt::grad_cost_perching_collision(const Eigen::Vector3d& pos,
   return false;
 }
 
-bool TrajOpt::check_collilsion(const Eigen::Vector3d& pos,
+bool TrajOpt::check_collilsion(const Eigen::Vector3d& tail_q_v, const Eigen::Vector3d& pos,
                                const Eigen::Vector3d& acc,
                                const Eigen::Vector3d& car_p) {
   if ((pos - car_p).norm() > platform_r_) {
@@ -1408,7 +1506,7 @@ bool TrajOpt::check_collilsion(const Eigen::Vector3d& pos,
   }
   static double eps = 1e-6;
 
-  Eigen::Vector3d a_i = -tail_q_v_;
+  Eigen::Vector3d a_i = -tail_q_v;
   double b_i = a_i.dot(car_p);
 
   Eigen::Vector3d thrust_f = acc - g_;
@@ -1451,6 +1549,61 @@ bool TrajOpt::feasibleCheck(Trajectory& traj) {
       return false;
     }
   }
+  return true;
+}
+
+bool TrajOpt::grad_cost_glide_cone(const Eigen::Vector3d& tail_q_v, 
+                                   const Eigen::Vector3d& pos,
+                                   const Eigen::Vector3d& car_p,
+                                   Eigen::Vector3d& gradp,
+                                   Eigen::Vector3d& grad_car_p,
+                                   double& cost) {
+  if (rhoCone_ <= 0.0) return false;
+
+  Eigen::Vector3d d_p = pos - car_p;
+  double d = d_p.norm();
+  if (d < 1e-4) return false;
+
+  // axis h
+  double h = d_p.dot(tail_q_v);
+  
+  // radial off
+  Eigen::Vector3d d_p_perp = d_p - h * tail_q_v;
+  double r_perp = d_p_perp.norm();
+  
+  // limit
+  double R_allow = h * std::tan(cone_theta_) + cone_r0_;
+
+  double g = r_perp - R_allow;
+  if (g <= 0.0) return false;
+
+  // Logistic
+  double exp_val = std::exp(logistic_k_ * (d - logistic_d_th_));
+  double sigma = 1.0 / (1.0 + exp_val);
+
+  double g2 = g * g;
+  double g3 = g2 * g;
+
+  cost = rhoCone_ * sigma * g3;
+
+  double d_sigma_d_d = -logistic_k_ * sigma * (1.0 - sigma);
+  Eigen::Vector3d grad_d_pos = d_p / d;
+  Eigen::Vector3d grad_sigma_pos = d_sigma_d_d * grad_d_pos;
+
+  Eigen::Vector3d grad_h_pos = tail_q_v;
+  Eigen::Vector3d grad_R_allow_pos = std::tan(cone_theta_) * grad_h_pos;
+  Eigen::Vector3d grad_r_perp_pos;
+  if (r_perp > 1e-4) {
+      grad_r_perp_pos = d_p_perp / r_perp;
+  } else {
+      grad_r_perp_pos.setZero();
+  }
+
+  Eigen::Vector3d grad_g_pos = grad_r_perp_pos - grad_R_allow_pos;
+
+  gradp = rhoCone_ * (grad_sigma_pos * g3 + sigma * 3.0 * g2 * grad_g_pos);
+  grad_car_p = -gradp;
+
   return true;
 }
 

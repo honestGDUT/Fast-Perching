@@ -7,6 +7,8 @@
 #include <quadrotor_msgs/PolynomialTrajectory.h>
 #include <traj_opt/traj_opt.h>
 #include <planning/target_estimator.hpp>
+#include <planning/target_platform.h>
+#include <planning/ackerman_predictor.h>
 
 #include <eigen3/Eigen/Core>
 #include <atomic>
@@ -30,6 +32,9 @@ class Nodelet : public nodelet::Nodelet {
   std::shared_ptr<traj_opt::TrajOpt> trajOptPtr_;
   std::shared_ptr<TargetEstimator> targetEstimatorPtr_;
 
+  std::shared_ptr<AckermannPredictor> ack_predictor_;
+  std::shared_ptr<TargetPlatform> target_platform_;
+
   // dynamic reconfigure
   using DynCfg = planning::PlanningTuningConfig;
   using DynServer = dynamic_reconfigure::Server<DynCfg>;
@@ -51,6 +56,10 @@ class Nodelet : public nodelet::Nodelet {
   // Initial state for replanning debug
   Eigen::Vector3d init_p_;
 
+  std::vector<Eigen::Vector3d> simulated_path_; // 用于纯仿真下记录并显示真实的拖尾历史轨迹
+  std::vector<std_msgs::ColorRGBA> simulated_path_colors_;
+  ros::Publisher sim_colored_traj_pub_;
+
   Trajectory traj_poly_;
   ros::Time replan_stamp_;
   int traj_id_ = 0;
@@ -66,6 +75,8 @@ class Nodelet : public nodelet::Nodelet {
   ros::Subscriber odom_sub_;
   Eigen::Vector3d odom_p_;
   bool has_odom_ = false;
+
+  ros::Publisher car_stop_pub_;
 
   void odom_callback(const nav_msgs::OdometryConstPtr& msg) {
     odom_p_(0) = msg->pose.pose.position.x;
@@ -133,22 +144,43 @@ class Nodelet : public nodelet::Nodelet {
     target_p = perching_p_;
     target_v = perching_v_;
 
+    double yaw_end = 0.0;
+    AckermannState ack_state;
     Eigen::Vector3d real_p, real_v;
-    if (targetEstimatorPtr_ && targetEstimatorPtr_->getTargetState(real_p, real_v)) {
+    if (targetEstimatorPtr_ && targetEstimatorPtr_->getAckermannState(ack_state)) {
+      double dist = (iniState.col(0) - ack_state.pos).norm();
+      double T_pred = std::min(3.0, std::max(0.0, dist / 1.5));
+      double dt_pred = 0.05;
+      std::vector<double> t_seq;
+      std::vector<Eigen::Vector3d> p_seq, v_seq, a_seq;
+      std::vector<double> yaw_seq;
+      
+      // 预测并更新多项式轨迹
+      ack_predictor_->predict(ack_state, T_pred + 2.0, dt_pred, t_seq, p_seq, v_seq, a_seq, yaw_seq);
+      target_platform_->updateTrajectory(t_seq, p_seq, yaw_seq);
+
+      // 根据预估飞行时间提取目标点状态
+      Eigen::Vector3d P_end = target_platform_->getPos(T_pred);
+      Eigen::Vector3d V_end = target_platform_->getVel(T_pred);
+      yaw_end = target_platform_->getYaw(T_pred);
+
+      // 对现有MINCO的 CV 模型进行欺骗，使得终点完全吻合
+      target_v = V_end;
+      target_p = P_end - target_v * T_pred;
+
+      ROS_INFO_THROTTLE(1.0, "[Planning] Ackermann: dist=%.1fm, T_pred=%.2fs", dist, T_pred);
+
+    } else if (targetEstimatorPtr_ && targetEstimatorPtr_->getTargetState(real_p, real_v) && false) {
       target_p = real_p;
       target_v = real_v;
-      //target_v.x() = 0.788;
-      ROS_INFO_THROTTLE(1.0, "[Planning] Using Real Target: P=%.2f %.2f %.2f", 
+      ROS_INFO_THROTTLE(1.0, "[Planning] Using CV Target: P=%.2f %.2f %.2f", 
                         target_p.x(), target_p.y(), target_p.z());
     } else {
       ROS_WARN_THROTTLE(5.0, "[Planning] Target lost or not init. Using Virtual Target.");
     }
     // ---------------------------------------------------
 
-    target_q.x() = 0.0;
-    target_q.y() = 0.0;
-    target_q.z() = 0.0;
-    target_q.w() = 1.0;
+    target_q = Eigen::Quaterniond(Eigen::AngleAxisd(yaw_end, Eigen::Vector3d::UnitZ()));
 
     Eigen::Vector3d axis = perching_axis_.normalized();
     double theta = perching_theta_ * 0.5;
@@ -168,7 +200,23 @@ class Nodelet : public nodelet::Nodelet {
               << land_q.y() << ","
               << land_q.z() << "," << std::endl;
 
-    generate_new_traj_success = trajOptPtr_->generate_traj(iniState, target_p, target_v, land_q, 10, traj);
+    traj_opt::TargetStateFunc target_state_func = [this, target_p, target_v, land_q](double t_pred, Eigen::Vector3d& tp, Eigen::Vector3d& tv, Eigen::Vector3d& ta, double& tyaw) {
+        AckermannState ack_state;
+        if (this->targetEstimatorPtr_ && this->targetEstimatorPtr_->getAckermannState(ack_state)) {
+            tp = this->target_platform_->getPos(t_pred);
+            tv = this->target_platform_->getVel(t_pred);
+            ta = this->target_platform_->getAcc(t_pred);
+            tyaw = this->target_platform_->getYaw(t_pred);
+        } else {
+            tp = target_p + target_v * t_pred;
+            tv = target_v;
+            ta.setZero();
+            tyaw = 0.0;
+        }
+    };
+        generate_new_traj_success = trajOptPtr_->generate_traj(iniState, target_state_func, perching_axis_, perching_theta_, 10, traj);
+
+    
     if (generate_new_traj_success) {
       visPtr_->visualize_traj(traj, "traj");
 
@@ -283,20 +331,97 @@ class Nodelet : public nodelet::Nodelet {
         visPtr_->pub_msg(msg, "odom");
       }
       // target
-      // Eigen::Vector3d fake_target_v = target_v * (1.0 + 0.5 * sin(1e6 * t));
-      // target_p = target_p + fake_target_v * dt;
-      // target_v *= 1.0001;
-      target_p = target_p + target_v * dt;
-      msg.pose.pose.position.x = target_p.x();
-      msg.pose.pose.position.y = target_p.y();
-      msg.pose.pose.position.z = target_p.z();
-      msg.pose.pose.orientation.w = land_q.w();
-      msg.pose.pose.orientation.x = land_q.x();
-      msg.pose.pose.orientation.y = land_q.y();
-      msg.pose.pose.orientation.z = land_q.z();
+      // { 获取当前时刻 t 阿克曼小车的真实动态位置和姿态 }
+      Eigen::Vector3d dyn_target_p = target_p;
+      Eigen::Quaterniond dyn_land_q = land_q;
+      if (target_platform_) {
+          dyn_target_p = target_platform_->getPos(t);
+          double dyn_yaw = target_platform_->getYaw(t);
+          Eigen::Quaterniond dyn_target_q(Eigen::AngleAxisd(dyn_yaw, Eigen::Vector3d::UnitZ()));
+          Eigen::Vector3d axis = perching_axis_.normalized();
+          double theta = perching_theta_ * 0.5;
+          Eigen::Quaterniond lq(cos(theta), axis.x()*sin(theta), axis.y()*sin(theta), axis.z()*sin(theta));
+          dyn_land_q = dyn_target_q * lq;
+      }
+
+      // target
+      msg.pose.pose.position.x = dyn_target_p.x();
+      msg.pose.pose.position.y = dyn_target_p.y();
+      msg.pose.pose.position.z = dyn_target_p.z();
+      msg.pose.pose.orientation.w = dyn_land_q.w();
+      msg.pose.pose.orientation.x = dyn_land_q.x();
+      msg.pose.pose.orientation.y = dyn_land_q.y();
+      msg.pose.pose.orientation.z = dyn_land_q.z();
       msg.header.stamp = ros::Time::now();
-      visPtr_->pub_msg(msg, "target_odom");
-      if (trajOptPtr_->check_collilsion(p, a, target_p)) {
+
+      // ============== FOV 可视化检测 =================
+      // 无人机当前姿态为 q, 假定下视角相机与无人机机系的 Pitch 偏置为 90 度
+      Eigen::Quaterniond fov_offset_q(Eigen::AngleAxisd(1.57079632679, Eigen::Vector3d::UnitY()));
+      Eigen::Quaterniond q_cam = q * fov_offset_q;
+      // 把无人机到小车的相对位置投影到当前相机坐标系
+      Eigen::Vector3d p_cam = q_cam.inverse() * (dyn_target_p - p);
+      
+      // 判断在不在视锥体内，因为此时前方是相机 X 轴，右方是 -Y，纵角对应 ±Z
+      bool in_fov = false;
+      if (p_cam.x() > 0.0 && p_cam.x() < 8.0) { // 最远距离
+        if (std::abs(p_cam.y() / p_cam.x()) <= 1.0 && 
+            std::abs(p_cam.z() / p_cam.x()) <= 0.75) {
+          in_fov = true;
+        }
+      }
+
+      // 给小车外部套一个带颜色的提示圆球 (如果在绿，不在红)
+      if(visPtr_) {
+          visPtr_->visualize_a_ball(dyn_target_p, 0.4, "target_in_fov", in_fov ? vis_utils::green : vis_utils::red, 0.8);
+      }
+
+      if (no_singlarity) {
+        // --- 核心修复：纯仿真下累加历史轨迹并单独发布（带颜色） ---
+        std_msgs::ColorRGBA point_color;
+        point_color.a = 1.0;
+        if (in_fov) {
+            point_color.r = 0.0; point_color.g = 1.0; point_color.b = 0.0; // 绿色表示FOV内
+        } else {
+            point_color.r = 1.0; point_color.g = 0.0; point_color.b = 0.0; // 红色表示FOV外
+        }
+        
+        simulated_path_.push_back(p);
+        simulated_path_colors_.push_back(point_color);
+        
+        if (simulated_path_.size() > 10000) { // 防止内存爆炸
+            simulated_path_.erase(simulated_path_.begin());
+            simulated_path_colors_.erase(simulated_path_colors_.begin());
+        }
+
+        if (sim_colored_traj_pub_.getNumSubscribers() > 0) {
+            visualization_msgs::Marker traj_color_msg;
+            traj_color_msg.header.frame_id = "world";
+            traj_color_msg.header.stamp = ros::Time::now();
+            traj_color_msg.ns = "colored_traj";
+            traj_color_msg.id = 0;
+            traj_color_msg.type = visualization_msgs::Marker::LINE_STRIP;
+            traj_color_msg.action = visualization_msgs::Marker::ADD;
+            traj_color_msg.scale.x = 0.05; // 线宽
+
+            if (simulated_path_.size() == simulated_path_colors_.size()) {
+                traj_color_msg.points.reserve(simulated_path_.size());
+                traj_color_msg.colors.reserve(simulated_path_colors_.size());
+                for (size_t i = 0; i < simulated_path_.size(); ++i) {
+                    geometry_msgs::Point pt;
+                    pt.x = simulated_path_[i].x();
+                    pt.y = simulated_path_[i].y();
+                    pt.z = simulated_path_[i].z();
+                    traj_color_msg.points.push_back(pt);
+                    traj_color_msg.colors.push_back(simulated_path_colors_[i]);
+                }
+                sim_colored_traj_pub_.publish(traj_color_msg);
+            }
+        }
+        // ---------------------------------------------
+      }
+      // ==============================================
+
+      if (trajOptPtr_->check_collilsion(dyn_land_q.toRotationMatrix().col(2), p, dyn_target_p, a)) {
         std::cout << "collide!  t: " << t << std::endl;
       }
       // TODO replan
@@ -304,8 +429,34 @@ class Nodelet : public nodelet::Nodelet {
         // ros::Duration(3.0).sleep();
 
         if (targetEstimatorPtr_) {
+          AckermannState ack_state;
           Eigen::Vector3d real_p, real_v;
-          if (targetEstimatorPtr_->getTargetState(real_p, real_v)) {
+          if (targetEstimatorPtr_->getAckermannState(ack_state)) {
+            double dist = (iniState.col(0) - ack_state.pos).norm();
+            double T_pred = std::min(1.0, std::max(0.0, dist /2));
+            double dt_pred = 0.05;
+            std::vector<double> t_seq;
+            std::vector<Eigen::Vector3d> p_seq, v_seq, a_seq;
+            std::vector<double> yaw_seq;
+            
+            ack_predictor_->predict(ack_state, T_pred + 2.0, dt_pred, t_seq, p_seq, v_seq, a_seq, yaw_seq);
+            target_platform_->updateTrajectory(t_seq, p_seq, yaw_seq);
+
+            Eigen::Vector3d P_end = target_platform_->getPos(T_pred);
+            Eigen::Vector3d V_end = target_platform_->getVel(T_pred);
+            double yaw_end = target_platform_->getYaw(T_pred);
+
+            target_v = V_end;
+            target_p = P_end - target_v * T_pred;
+            
+            // Replan orientation based on yaw (using same yaw to land_q mapping)
+            Eigen::Quaterniond target_q(Eigen::AngleAxisd(yaw_end, Eigen::Vector3d::UnitZ()));
+            Eigen::Vector3d axis = perching_axis_.normalized();
+            double theta = perching_theta_ * 0.5;
+            Eigen::Quaterniond lq(cos(theta), axis.x()*sin(theta), axis.y()*sin(theta), axis.z()*sin(theta));
+            land_q = target_q * lq;
+
+          } else if (targetEstimatorPtr_->getTargetState(real_p, real_v)) {
             target_p = real_p;
             target_v = real_v;
           }
@@ -319,7 +470,21 @@ class Nodelet : public nodelet::Nodelet {
                   << iniState << std::endl;
         std::cout << "target_p: " << target_p.transpose() << std::endl;
         std::cout << "target_v: " << target_v.transpose() << std::endl;
-        trajOptPtr_->generate_traj(iniState, target_p, target_v, land_q, 10, traj, t);
+        traj_opt::TargetStateFunc target_state_func_replan = [this, target_p, target_v, land_q](double t_pred, Eigen::Vector3d& tp, Eigen::Vector3d& tv, Eigen::Vector3d& ta, double& tyaw) {
+            AckermannState ack_state;
+            if (this->targetEstimatorPtr_ && this->targetEstimatorPtr_->getAckermannState(ack_state)) {
+                tp = this->target_platform_->getPos(t_pred);
+                tv = this->target_platform_->getVel(t_pred);
+                ta = this->target_platform_->getAcc(t_pred);
+                tyaw = this->target_platform_->getYaw(t_pred);
+            } else {
+                tp = target_p + target_v * t_pred;
+                tv = target_v;
+                ta.setZero();
+                tyaw = 0.0;
+            }
+        };
+        trajOptPtr_->generate_traj(iniState, target_state_func_replan, perching_axis_, perching_theta_, 10, traj, t);
         visPtr_->visualize_traj(traj, "traj");
 
         quadrotor_msgs::PolynomialTrajectory traj_msg;
@@ -330,6 +495,21 @@ class Nodelet : public nodelet::Nodelet {
         std::cout << "max omega: " << max_omega << std::endl;
       }
     }
+    
+    // Check if we are close enough at the end of the trajectory
+    if (targetEstimatorPtr_) {
+      AckermannState ack_state;
+      if (targetEstimatorPtr_->getAckermannState(ack_state)) {
+        double dist_xy = (traj.getPos(traj.getTotalDuration()).head<2>() - ack_state.pos.head<2>()).norm();
+        double dist_z = std::abs(traj.getPos(traj.getTotalDuration()).z() - ack_state.pos.z());
+        if (dist_xy < 0.5 && dist_z < 1.5) {
+            std_msgs::Empty stop_msg;
+            car_stop_pub_.publish(stop_msg);
+            ROS_INFO("[Planning] Trajectory finished! XY: %.2fm, Z: %.2fm. Stopping car.", dist_xy, dist_z);
+        }
+      }
+    }
+
     std::cout << "Final Position: " << traj.getPos(traj.getTotalDuration()).transpose() << std::endl;
     std::cout << "tailV: " << traj.getVel(traj.getTotalDuration()).transpose() << std::endl;
     std::cout << "max thrust: " << traj.getMaxThrust() << std::endl;
@@ -365,6 +545,10 @@ class Nodelet : public nodelet::Nodelet {
     visPtr_ = std::make_shared<vis_utils::VisUtils>(nh);
     trajOptPtr_ = std::make_shared<traj_opt::TrajOpt>(nh);
     targetEstimatorPtr_ = std::make_shared<TargetEstimator>(nh);
+    
+    ack_predictor_ = std::make_shared<AckermannPredictor>();
+    ack_predictor_->init(0.5); // Default wheelbase
+    target_platform_ = std::make_shared<TargetPlatform>();
 
     // dynamic reconfigure (runtime tuning)
     dyn_server_ = std::make_shared<DynServer>(nh);
@@ -413,6 +597,12 @@ class Nodelet : public nodelet::Nodelet {
         trajOptPtr_->updateCameraParams(config.cam_fx, config.cam_fy, config.cam_cx, config.cam_cy,
                                         q_bc, t_bc);
                                         
+        // Funnel Params
+        trajOptPtr_->updateFunnelParams(config.floor_z, config.floor_R_hover, config.floor_slope, config.floor_z_flight);
+
+        // Cone Params
+        trajOptPtr_->updateConeParams(config.rhoCone, config.cone_theta, config.cone_r0, config.logistic_k, config.logistic_d_th);
+
         // Viz Params
         trajOptPtr_->updateVizParams(config.vis_perception, config.vis_perception_every_n, config.vis_perception_prefix);
         
@@ -420,6 +610,7 @@ class Nodelet : public nodelet::Nodelet {
         trajOptPtr_->setPauseDebug(config.pause_debug);
 
         traj_pub_ = nh.advertise<quadrotor_msgs::PolynomialTrajectory>("trajectory", 50);
+        sim_colored_traj_pub_ = nh.advertise<visualization_msgs::Marker>("simulated_colored_traj", 10);
       }
     };
     dyn_server_->setCallback(cb);
@@ -428,6 +619,7 @@ class Nodelet : public nodelet::Nodelet {
 
     triger_sub_ = nh.subscribe<geometry_msgs::PoseStamped>("triger", 10, &Nodelet::triger_callback, this, ros::TransportHints().tcpNoDelay());
     odom_sub_ = nh.subscribe<nav_msgs::Odometry>("/iris_0/mavros/local_position/odom", 10, &Nodelet::odom_callback, this, ros::TransportHints().tcpNoDelay());
+    car_stop_pub_ = nh.advertise<std_msgs::Empty>("/target/ackermann_sim_node/stop", 10);
     ROS_WARN("Planning node initialized!");
   }
 

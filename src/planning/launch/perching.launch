@@ -28,12 +28,6 @@
       <!-- Prevent TF_REPEATED_DATA: only one instance should publish TF frames -->
       <param name="publish_tf" value="false"/>
     </node>
-    <node pkg="odom_visualization" name="odom_visualization_plate" type="odom_visualization_plate" output="screen">
-      <remap from="~odom" to="planning/target_odom" />
-      <param name="height" value="1.2"/>
-      <param name="width" value="1.6"/>
-      <param name="platform_r" value="1.0"/>
-    </node>
 
     <node pkg="nodelet" type="nodelet" name="manager" args="manager" output="screen">
       <param name="num_worker_threads" value="16"/>
@@ -54,7 +48,7 @@
       <param name="vmax" value="2"/>
       <param name="amax" value="2"/>
 
-      <param name="thrust_max" value="15.0"/>
+      <param name="thrust_max" value="12.0"/>
       <param name="thrust_min" value="5.0"/>
       <param name="omega_max" value="3.0"/>
       <param name="omega_yaw_max" value="0.5"/>
@@ -73,6 +67,18 @@
       <param name="rhoOmega" value="100000.0"/>
       <param name="rhoPerchingCollision" value="1000000.0"/>
 
+      <!-- ===== 下滑道圆锥安全包络约束参数 ===== -->
+      <!-- 圆锥约束权重，rhoCone <= 0 表示不启用。推荐值：100000.0 -->
+      <param name="rhoCone" value="0.0"/>
+      <!-- 圆锥角半角 (弧度)。30度 = 0.5235987756 -->
+      <param name="cone_theta" value="0.7235987756"/>
+      <!-- 降落平台平面的半径容差 (米) -->
+      <param name="cone_r0" value="0.5"/>
+      <!-- Logistic函数的陡峭程度，值越大，约束激活越突然 (过渡越快) -->
+      <param name="logistic_k" value="1.0"/>
+      <!-- Logistic函数的距离阈值 (米)，当此距离小于阈值时，圆锥约束开始强烈生效 -->
+      <param name="logistic_d_th" value="3.0"/>
+
       <!-- ===== Perception (image-space) cost & visualization =====
            If enabled, traj_opt will publish the target projection and a ray marker.
            Topics (under this node namespace):
@@ -85,7 +91,7 @@
              <vis_perception_prefix>/text_marker (visualization_msgs/Marker)
       -->
       <param name="use_perception" value="true"/>
-      <param name="rhoPerception" value="1"/>
+      <param name="rhoPerception" value="1.0"/>
       <!-- distance gating window [dmin, dmax] in meters -->
       <param name="perception_dmin" value="0.3"/>
       <param name="perception_dmax" value="2.0"/>
@@ -115,7 +121,7 @@
       <!-- <param name="perching_pz" value="1.0"/> -->
       <!-- <param name="perching_pz" value="1.5"/> -->
       <param name="perching_pz" value="1.5"/>
-      <param name="perching_vx" value="0.0"/>
+      <param name="perching_vx" value="1.0"/>
       <param name="perching_vy" value="0.0"/>
       <param name="perching_vz" value="0.0"/>
 
@@ -129,11 +135,73 @@
       <!-- <param name="perching_theta" value="-0.5"/> -->
       <!-- <param name="perching_theta" value="-3"/> -->
 
-      <param name="replan" value="true"/>
+      <param name="replan" value="false"/>
       <param name="pause_debug" value="false"/>
 
+      <!-- <param name="target_odom_topic" value="/ugv_0/odom" />
+      <param name="target_vel_topic" value="/ugv_0/vel" />
+      <param name="car_stop_topic" value="/move_ugv_curve/stop" /> -->
+      <param name="ugv_z_offset" value="1.6"/>
+      <param name="ugv_x_offset" value="0.5"/>
+    </node>
+
+
+
+</group>
+
+
+
+<group ns="target" >
+    <arg name="sim_target" default="true" />
+    <node pkg="planning" type="ackermann_sim.py" name="ackermann_sim_node" output="screen" if="$(arg sim_target)">
+        <!-- 开启跑预设曲线模式 -->
+        <param name="use_curve" value="true" />
+        
+        <!-- 曲线类型选择：8_figure (八字形) 或 s_curve (S型前进曲线) 或 straight_line (直线) -->
+        <param name="curve_type" value="s_curve" />
+        
+        <!-- 改变最大速度 -->
+        <param name="max_speed" value="1.5" />
+        
+        <!-- 定义轨迹参数 -->
+        <param name="curve_center_x" value="6.0" />
+        <param name="curve_center_y" value="0.0" />
+        <!-- (新增) 回旋线八字形配置 -->
+        
+        <!-- 设定小车打方向盘的过渡距离 -->
+        <!-- 值越大，车打方向盘越温柔，直线进入弯道的过程越长，车身越稳定 -->
+        <param name="g2_L_c" value="2.0" />
+
+        <!-- 设定弯心(最旁边圆弧)的轨迹半径 -->
+        <!-- 值越大，两侧圆环越大，越占地，但也越能让车全速冲过而不侧滑 -->
+        <!-- (注: 如果设置过小, 比如 0.5, 节点会自动将其强制提升到小车能转出的理论最小半径) -->
+        <param name="g2_r_arc" value="5.5" />
+
+        <!-- 设定中心交叉点的锐利度(出弯汇合或发车角), 单位是 角度(度) -->
+        <!-- 常见取值 20 - 45 度。角度越大，整个8字形像两颗肥胖的圆球粘在一起；
+             角度向10度甚至5度靠近，整个8字形会被横向极为拉长、压扁成两根香肠 -->
+        <param name="g2_theta_0" value="30.0" />
+    </node>
+
+    <arg name="sim_car" default="true" />
+
+    <node pkg="odom_visualization" name="odom_visualization_car" type="odom_visualization_car" output="screen" if="$(arg sim_car)">
+      <!-- <remap from="~odom" to="odom" /> -->
+      <remap from="~odom" to="/drone0/planning/target_odom" />
+      <param name="mesh_resource" value="package://odom_visualization/meshes/car.dae"/>
+      <param name="robot_scale" value="0.1"/>
+      <param name="publish_tf" value="false"/>
     </node>
 </group>
+
+    <arg name="sim_plate" default="false" />
+    <node pkg="odom_visualization" name="odom_visualization_plate" type="odom_visualization_plate" output="screen" if="$(arg sim_plate)">
+      <remap from="~odom" to="planning/target_odom" />
+      <param name="height" value="1.2"/>
+      <param name="width" value="1.6"/>
+      <param name="platform_r" value="1.0"/>
+    </node>
+
     <node pkg="traj_opt" type="traj_server" name="traj_server" output="screen">
       <param name="use_px4_native_ctrl" value="false"/>
       <remap from="~odom" to="/iris_0/mavros/local_position/odom" />
