@@ -20,7 +20,6 @@ void AckermannParser::processOdom(const nav_msgs::OdometryConstPtr& msg) {
     current_state_.pos.z() = msg->pose.pose.position.z;
 
     // 2. 解析航向角 (Yaw)
-    // 仿真器输出的是包含偏航的四元数，这里转为 Euler 角
     tf2::Quaternion q(
         msg->pose.pose.orientation.x,
         msg->pose.pose.orientation.y,
@@ -30,38 +29,54 @@ void AckermannParser::processOdom(const nav_msgs::OdometryConstPtr& msg) {
     tf2::Matrix3x3 m(q);
     double roll, pitch, yaw;
     m.getRPY(roll, pitch, yaw);
-    current_state_.yaw = yaw;
 
     // 3. 提取纵向基准速度 (Velocity)
     double current_v = msg->twist.twist.linear.x;
-    current_state_.v = current_v;
 
     // 4. 逆解物理前轮转向角 (Steering Delta)
-    // 根据阿克曼后轴质心运动学: omega = (v / L) * tan(delta)
-    // 反推: delta = atan2(omega * L, v)
     double angular_z = msg->twist.twist.angular.z;
+    double current_delta = 0.0;
     if (std::abs(current_v) < 1e-3) {
-        // v 过小或者静止时，为避免除 0 不稳定且转向无意义，清零
-        current_state_.delta = 0.0;
+        current_delta = 0.0;
     } else {
-        current_state_.delta = std::atan2(angular_z * wheelbase_, current_v);
+        current_delta = std::atan2(angular_z * wheelbase_, current_v);
     }
 
     // 5. 差分计算纵向加速度 (Acceleration)
     ros::Time current_time = msg->header.stamp;
+    double current_a = 0.0;
     if (!initialized_) {
-        current_state_.a = 0.0;
+        current_a = 0.0;
+        filtered_v_ = current_v;
+        filtered_a_ = current_a;
+        filtered_yaw_ = yaw;
+        filtered_delta_ = current_delta;
         initialized_ = true;
     } else {
         double dt = (current_time - last_time_).toSec();
-        if (dt > 0.0 && dt < 1.0) {  // 加入 dt 限定保护，防止 ROS 时钟跳跃导致奇异的冲击
-            current_state_.a = (current_v - last_v_) / dt;
+        if (dt > 0.0 && dt < 1.0) {
+            current_a = (current_v - last_v_) / dt;
         } else {
-            current_state_.a = 0.0;
+            current_a = 0.0;
         }
+        // 一阶低通滤波
+        filtered_v_ = alpha_v_ * current_v + (1.0 - alpha_v_) * filtered_v_;
+        filtered_a_ = alpha_a_ * current_a + (1.0 - alpha_a_) * filtered_a_;
+        // yaw角度滤波需考虑周期性
+        double dyaw = yaw - filtered_yaw_;
+        if (dyaw > M_PI) dyaw -= 2 * M_PI;
+        if (dyaw < -M_PI) dyaw += 2 * M_PI;
+        filtered_yaw_ += alpha_yaw_ * dyaw;
+        if (filtered_yaw_ > M_PI) filtered_yaw_ -= 2 * M_PI;
+        if (filtered_yaw_ < -M_PI) filtered_yaw_ += 2 * M_PI;
+        filtered_delta_ = alpha_delta_ * current_delta + (1.0 - alpha_delta_) * filtered_delta_;
     }
 
-    // 赋值并保存上下文用于下次差分
+    // 更新状态
+    current_state_.yaw = filtered_yaw_;
+    current_state_.v = filtered_v_;
+    current_state_.a = filtered_a_;
+    current_state_.delta = filtered_delta_;
     current_state_.L = wheelbase_;
     last_v_ = current_v;
     last_time_ = current_time;

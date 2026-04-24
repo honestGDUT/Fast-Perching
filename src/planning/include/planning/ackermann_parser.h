@@ -32,7 +32,16 @@ public:
 private:
     double wheelbase_;                // 轴距
     AckermannState current_state_;    // 当前维护的完整状态
-    
+    // --- 滤波相关 ---
+    double alpha_v_ = 0.2; // 低通滤波系数
+    double alpha_a_ = 0.2;
+    double alpha_yaw_ = 0.2;
+    double alpha_delta_ = 0.2;
+    double filtered_v_ = 0.0;
+    double filtered_a_ = 0.0;
+    double filtered_yaw_ = 0.0;
+    double filtered_delta_ = 0.0;
+    // ---
     bool initialized_;
     double last_v_;                   // 上一帧纵向速度 (用于差分计算加速度)
     ros::Time last_time_;             // 上一帧时间戳

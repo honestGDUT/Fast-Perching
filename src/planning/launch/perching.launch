@@ -45,10 +45,10 @@
       <param name="plan_hz" value="20"/>
 
       <param name="K" value="16"/>
-      <param name="vmax" value="2"/>
-      <param name="amax" value="2"/>
+      <param name="vmax" value="3"/>
+      <param name="amax" value="3"/>
 
-      <param name="thrust_max" value="12.0"/>
+      <param name="thrust_max" value="17.0"/>
       <param name="thrust_min" value="5.0"/>
       <param name="omega_max" value="3.0"/>
       <param name="omega_yaw_max" value="0.5"/>
@@ -58,7 +58,7 @@
       <param name="platform_r" value="1.0"/>
       <param name="v_plus" value="0.1"/>
 
-      <param name="rhoT" value="100000.0"/>
+      <param name="rhoT" value="80000.0"/>
       <param name="rhoP" value="100000000.0"/>
       <param name="rhoV" value="10000.0"/>
       <param name="rhoA" value="10000.0"/>
@@ -69,15 +69,15 @@
 
       <!-- ===== 下滑道圆锥安全包络约束参数 ===== -->
       <!-- 圆锥约束权重，rhoCone <= 0 表示不启用。推荐值：100000.0 -->
-      <param name="rhoCone" value="0.0"/>
+      <param name="rhoCone" value="10000000.0"/>
       <!-- 圆锥角半角 (弧度)。30度 = 0.5235987756 -->
-      <param name="cone_theta" value="0.7235987756"/>
+      <param name="cone_theta" value="0.5235987756"/>
       <!-- 降落平台平面的半径容差 (米) -->
-      <param name="cone_r0" value="0.5"/>
+      <param name="cone_r0" value="0.1"/>
       <!-- Logistic函数的陡峭程度，值越大，约束激活越突然 (过渡越快) -->
-      <param name="logistic_k" value="1.0"/>
+      <param name="logistic_k" value="5.0"/>
       <!-- Logistic函数的距离阈值 (米)，当此距离小于阈值时，圆锥约束开始强烈生效 -->
-      <param name="logistic_d_th" value="3.0"/>
+      <param name="logistic_d_th" value="2.0"/>
 
       <!-- ===== Perception (image-space) cost & visualization =====
            If enabled, traj_opt will publish the target projection and a ray marker.
@@ -91,7 +91,7 @@
              <vis_perception_prefix>/text_marker (visualization_msgs/Marker)
       -->
       <param name="use_perception" value="true"/>
-      <param name="rhoPerception" value="1.0"/>
+      <param name="rhoPerception" value="0.1"/>
       <!-- distance gating window [dmin, dmax] in meters -->
       <param name="perception_dmin" value="0.3"/>
       <param name="perception_dmax" value="2.0"/>
@@ -135,7 +135,7 @@
       <!-- <param name="perching_theta" value="-0.5"/> -->
       <!-- <param name="perching_theta" value="-3"/> -->
 
-      <param name="replan" value="false"/>
+      <param name="replan" value="true"/>
       <param name="pause_debug" value="false"/>
 
       <!-- <param name="target_odom_topic" value="/ugv_0/odom" />

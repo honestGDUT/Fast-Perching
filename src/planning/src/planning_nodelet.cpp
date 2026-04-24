@@ -149,7 +149,7 @@ class Nodelet : public nodelet::Nodelet {
     Eigen::Vector3d real_p, real_v;
     if (targetEstimatorPtr_ && targetEstimatorPtr_->getAckermannState(ack_state)) {
       double dist = (iniState.col(0) - ack_state.pos).norm();
-      double T_pred = std::min(1.0, std::max(0.0, dist / 1.5));
+      double T_pred = std::min(3.0, std::max(0.0, dist / 1.5));
       double dt_pred = 0.05;
       std::vector<double> t_seq;
       std::vector<Eigen::Vector3d> p_seq, v_seq, a_seq;
@@ -433,7 +433,7 @@ class Nodelet : public nodelet::Nodelet {
           Eigen::Vector3d real_p, real_v;
           if (targetEstimatorPtr_->getAckermannState(ack_state)) {
             double dist = (iniState.col(0) - ack_state.pos).norm();
-            double T_pred = std::min(1.0, std::max(0.0, dist /2));
+            double T_pred = std::min(3.0, std::max(0.0, dist /2));
             double dt_pred = 0.05;
             std::vector<double> t_seq;
             std::vector<Eigen::Vector3d> p_seq, v_seq, a_seq;

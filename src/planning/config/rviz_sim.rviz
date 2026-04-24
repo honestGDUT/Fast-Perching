@@ -129,23 +129,24 @@ Visualization Manager:
               Marker Topic: /drone0/odom_visualization/robot
               Name: robot
               Namespaces:
-                {}
+                mesh: true
               Queue Size: 100
               Value: true
             - Class: rviz/MarkerArray
-              Enabled: true
+              Enabled: false
               Marker Topic: /drone0/odom_visualization/fov_visual
               Name: fov
               Namespaces:
                 {}
               Queue Size: 100
-              Value: true
+              Value: false
             - Class: rviz/MarkerArray
               Enabled: true
               Marker Topic: /drone0/odom_visualization_down/down_fov_visual
               Name: down_fov
               Namespaces:
-                {}
+                fov_edges: true
+                fov_nodes: true
               Queue Size: 100
               Value: true
           Enabled: true
@@ -428,7 +429,7 @@ Visualization Manager:
       Marker Topic: /drone0/planning/simulated_colored_traj
       Name: simulated_colored_traj
       Namespaces:
-        {}
+        colored_traj: true
       Queue Size: 100
       Value: true
     - Class: rviz/Marker
@@ -460,7 +461,7 @@ Visualization Manager:
       Marker Topic: /drone0/planning/target_in_fov
       Name: Target In FOV
       Namespaces:
-        {}
+        "": true
       Queue Size: 100
       Value: true
     - Alpha: 1
@@ -516,7 +517,7 @@ Visualization Manager:
       Marker Topic: /drone0/odom_visualization_down/robot
       Name: Marker Down
       Namespaces:
-        {}
+        mesh: true
       Queue Size: 100
       Value: true
     - Class: rviz/Group
@@ -829,7 +830,7 @@ Visualization Manager:
               Marker Topic: /target/odom_visualization_car/robot
               Name: drone
               Namespaces:
-                mesh: true
+                {}
               Queue Size: 100
               Value: true
           Enabled: true
@@ -960,7 +961,7 @@ Visualization Manager:
   Views:
     Current:
       Class: rviz/XYOrbit
-      Distance: 32.83755111694336
+      Distance: 19.58030891418457
       Enable Stereo Rendering:
         Stereo Eye Separation: 0.05999999865889549
         Stereo Focal Distance: 1
@@ -968,17 +969,17 @@ Visualization Manager:
         Value: false
       Field of View: 0.7853981852531433
       Focal Point:
-        X: 27.12866973876953
-        Y: -11.648853302001953
-        Z: -4.75493652629666e-06
+        X: 18.630599975585938
+        Y: -10.402429580688477
+        Z: -1.6177227735170163e-06
       Focal Shape Fixed Size: true
       Focal Shape Size: 0.05000000074505806
       Invert Z Axis: false
       Name: Current View
       Near Clip Distance: 0.009999999776482582
-      Pitch: 0.9953970313072205
+      Pitch: 0.169796422123909
       Target Frame: world
-      Yaw: 4.473561763763428
+      Yaw: 4.3085618019104
     Saved: ~
 Window Geometry:
   Displays:
@@ -994,5 +995,5 @@ Window Geometry:
   Views:
     collapsed: true
   Width: 1498
-  X: 640
-  Y: 291
+  X: 572
+  Y: 486

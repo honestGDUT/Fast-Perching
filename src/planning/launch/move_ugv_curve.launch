@@ -9,16 +9,16 @@
   <arg name="init_x" default="0.0" />
   <arg name="init_y" default="0.0" />
   <arg name="wheelbase" default="0.5" />
-  <arg name="max_speed" default="1.0" />
+  <arg name="max_speed" default="1.5" />
   
   <arg name="use_curve" default="true" />
-  <arg name="curve_type" default="straight_line" /> <!-- '8_figure', 's_curve', 'straight_line' -->
+  <arg name="curve_type" default="s_curve" /> <!-- '8_figure', 's_curve', 'straight_line' -->
   <arg name="curve_center_x" default="6.0" />
   <arg name="curve_center_y" default="0.0" />
   
-  <arg name="g2_r_arc" default="2.0" />
+  <arg name="g2_r_arc" default="8.0" />
   <arg name="g2_theta_0" default="30.0" />
-  <arg name="g2_L_c" default="2.0" />
+  <arg name="g2_L_c" default="20.0" />
   
   <arg name="kp" default="1.5" />
   <arg name="ki" default="0.05" />

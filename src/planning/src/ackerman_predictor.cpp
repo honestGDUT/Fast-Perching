@@ -56,6 +56,45 @@ void AckermannPredictor::predict(const AckermannState& start_state, double T, do
 
         t += dt;
     }
+
+    // --- 滑动窗口滤波 ---
+    const int win = 5; // 窗口大小，可调
+    // v_seq
+    for (size_t i = 0; i < v_seq.size(); ++i) {
+        Eigen::Vector3d sum = Eigen::Vector3d::Zero();
+        int count = 0;
+        for (int j = std::max<int>(0, i - win); j <= std::min<int>(v_seq.size() - 1, i + win); ++j) {
+            sum += v_seq[j];
+            count++;
+        }
+        v_seq[i] = sum / count;
+    }
+    // a_seq
+    for (size_t i = 0; i < a_seq.size(); ++i) {
+        Eigen::Vector3d sum = Eigen::Vector3d::Zero();
+        int count = 0;
+        for (int j = std::max<int>(0, i - win); j <= std::min<int>(a_seq.size() - 1, i + win); ++j) {
+            sum += a_seq[j];
+            count++;
+        }
+        a_seq[i] = sum / count;
+    }
+    // yaw_seq
+    for (size_t i = 0; i < yaw_seq.size(); ++i) {
+        double sum = 0.0;
+        int count = 0;
+        for (int j = std::max<int>(0, i - win); j <= std::min<int>(yaw_seq.size() - 1, i + win); ++j) {
+            double dyaw = yaw_seq[j] - yaw_seq[i];
+            if (dyaw > M_PI) dyaw -= 2 * M_PI;
+            if (dyaw < -M_PI) dyaw += 2 * M_PI;
+            sum += yaw_seq[i] + dyaw;
+            count++;
+        }
+        yaw_seq[i] = sum / count;
+        // wrap
+        if (yaw_seq[i] > M_PI) yaw_seq[i] -= 2 * M_PI;
+        if (yaw_seq[i] < -M_PI) yaw_seq[i] += 2 * M_PI;
+    }
 }
 
 Eigen::VectorXd AckermannPredictor::fitPolynomial8(const std::vector<double>& t_seq, const std::vector<double>& data_seq) {
