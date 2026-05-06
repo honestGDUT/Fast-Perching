@@ -310,23 +310,7 @@ class Nodelet : public nodelet::Nodelet {
             target_v = real_v;
           }
         }
-        //模拟目标突然刹车
-        static int cnt = 0;
-        static bool once = true;
-        static Eigen::Vector3d fake_target_p = Eigen::Vector3d::Zero();
-        cnt ++;
-        if(cnt>20.0){
-          // target_p.setZero();
-          // target_v.setZero();
-          if(once){
-            fake_target_p = target_p;
-            once = false;
-          }
-          target_p = fake_target_p;
-          target_v.x() = 0.0;
-          target_v.y() = 0.0;
-          target_v.z() = 0.0;
-        }
+       
         iniState.col(0) = traj.getPos(t);
         iniState.col(1) = traj.getVel(t);
         iniState.col(2) = traj.getAcc(t);
