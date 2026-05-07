@@ -59,6 +59,24 @@ class Nodelet : public nodelet::Nodelet {
 
   int plan_hz_ = 20;
 
+  // Add real-time target tracking vars
+  bool active_tracking_ = false;
+  double last_callback_time_ = -1.0;
+  int curve_type_ = 0;
+  double curve_speed_ = 1.0;
+  double curve_omega_ = 0.5;
+  double curve_radius_ = 1.0;
+  double target_yaw_ = 0.0;
+  Eigen::Vector3d current_target_p_;
+  Eigen::Vector3d current_target_v_;
+  
+  // Comm limit simulation
+  double target_update_hz_ = 2.0; // 2Hz message receive rate
+  double last_target_recv_time_ = -1.0;
+  Eigen::Vector3d received_target_p_;
+  Eigen::Vector3d received_target_v_;
+  double received_target_yaw_ = 0.0;
+
   std::atomic_bool triger_received_ = ATOMIC_VAR_INIT(false);
 
   // Position command publishing (similar to traj_server)
@@ -107,49 +125,114 @@ class Nodelet : public nodelet::Nodelet {
   void triger_callback(const geometry_msgs::PoseStampedConstPtr& msgPtr) {
     goal_ << msgPtr->pose.position.x, msgPtr->pose.position.y, 1.0;
     triger_received_ = true;
+    active_tracking_ = true;
+    last_callback_time_ = -1.0;
+    current_target_p_ = perching_p_;
+    current_target_v_ = perching_v_;
+    if (current_target_v_.norm() > 0.01) {
+        target_yaw_ = atan2(current_target_v_.y(), current_target_v_.x());
+    } else {
+        target_yaw_ = 0.0;
+    }
+    received_target_p_ = current_target_p_;
+    received_target_v_ = current_target_v_;
+    received_target_yaw_ = target_yaw_;
+    last_target_recv_time_ = ros::Time::now().toSec();
   }
 
   void debug_timer_callback(const ros::TimerEvent& event) {
-    if (!triger_received_) {
+    if (!active_tracking_) {
       return;
     }
+
+    double now = ros::Time::now().toSec();
+    double dt = 0.0;
+    if (last_callback_time_ < 0) {
+      dt = 1.0 / plan_hz_;
+    } else {
+      dt = now - last_callback_time_;
+    }
+    last_callback_time_ = now;
+
+    // Update "Real" Target State (Truth in Simulation at 20Hz)
+    switch (curve_type_) {
+      case 0: // straight
+        current_target_p_ = current_target_p_ + current_target_v_ * dt;
+        break;
+      case 1: { // circle (constant yaw rate)
+        double speed = curve_speed_;
+        target_yaw_ += curve_omega_ * dt;
+        current_target_v_.x() = speed * cos(target_yaw_);
+        current_target_v_.y() = speed * sin(target_yaw_);
+        current_target_v_.z() = 0;
+        current_target_p_ = current_target_p_ + current_target_v_ * dt;
+        break;
+      }
+      case 2: { // sine lateral oscillation
+        double speed = curve_speed_;
+        double lateral = curve_radius_ * curve_omega_ * cos(now * curve_omega_);
+        current_target_v_.x() = speed;
+        current_target_v_.y() = lateral;
+        current_target_v_.z() = 0;
+        current_target_p_ = current_target_p_ + current_target_v_ * dt;
+        if (current_target_v_.norm() > 0.01) {
+            target_yaw_ = atan2(current_target_v_.y(), current_target_v_.x());
+        }
+        break;
+      }
+      default:
+        current_target_p_ = current_target_p_ + current_target_v_ * dt;
+    }
+
+    // --- Communication Limit Simulation ---
+    // Update drone's "received" knowledge only at target_update_hz_
+    if (now - last_target_recv_time_ >= 1.0 / target_update_hz_) {
+        received_target_p_ = current_target_p_;
+        received_target_v_ = current_target_v_;
+        received_target_yaw_ = target_yaw_;
+        last_target_recv_time_ = now;
+    } else {
+        // Blind window: Drone linearly extrapolates the last received state
+        // It doesn't know about angular/curve changes since the last message!
+        received_target_p_ = received_target_p_ + received_target_v_ * dt;
+    }
+
+    // The trajectories are planned using what the drone current knows (received state)
+    Eigen::Vector3d target_p = received_target_p_;
+    Eigen::Vector3d target_v = received_target_v_;
+    double plan_yaw = received_target_yaw_;
+
+    // Generate Initial State
     Eigen::MatrixXd iniState;
     iniState.setZero(3, 4);
-    bool generate_new_traj_success = false;
-    Trajectory traj;
-    Eigen::Vector3d target_p, target_v;
-    Eigen::Quaterniond target_q;
-    Eigen::Quaterniond land_q(1, 0, 0, 0);
-
-    iniState.setZero();
-    if (has_odom_) {
-      iniState.col(0) = odom_p_;
-    } else {
-      iniState.col(0) = init_p_;
-    }
-    iniState.col(1) = perching_v_;
     
-    // --- Update Target State from Perception or Config ---
-    target_p = perching_p_;
-    target_v = perching_v_;
-
-    Eigen::Vector3d real_p, real_v;
-    if (targetEstimatorPtr_ && targetEstimatorPtr_->getTargetState(real_p, real_v)) {
-      target_p = real_p;
-      target_v = real_v;
-      //target_v.x() = 0.788;
-      ROS_INFO_THROTTLE(1.0, "[Planning] Using Real Target: P=%.2f %.2f %.2f", 
-                        target_p.x(), target_p.y(), target_p.z());
+    // In actual flight we use odom_p_, in debug we use the previously planned trajectory state a bit into the future
+    if (has_odom_ && !debug_) {
+      iniState.col(0) = odom_p_; 
+      // Simplified: fallback vel/acc from last traj 
+      if (traj_poly_.getTotalDuration() > 0) {
+        iniState.col(1) = traj_poly_.getVel(0.0);
+        iniState.col(2) = traj_poly_.getAcc(0.0);
+        iniState.col(3) = traj_poly_.getJer(0.0);
+      }
     } else {
-      ROS_WARN_THROTTLE(5.0, "[Planning] Target lost or not init. Using Virtual Target.");
+      if (traj_poly_.getTotalDuration() > dt) {
+        iniState.col(0) = traj_poly_.getPos(dt);
+        iniState.col(1) = traj_poly_.getVel(dt);
+        iniState.col(2) = traj_poly_.getAcc(dt);
+        iniState.col(3) = traj_poly_.getJer(dt);
+      } else {
+        iniState.col(0) = init_p_;
+        iniState.col(1) = perching_v_;
+      }
     }
-    // ---------------------------------------------------
 
-    target_q.x() = 0.0;
-    target_q.y() = 0.0;
-    target_q.z() = 0.0;
-    target_q.w() = 1.0;
+    // Dynamic Land Q calculation (rotate land gear with the moving target)
+    Eigen::Quaterniond target_q;
+    Eigen::AngleAxisd Rz(plan_yaw, Eigen::Vector3d::UnitZ());
+    target_q = Eigen::Quaterniond(Rz);
 
+    Eigen::Quaterniond land_q(1, 0, 0, 0);
     Eigen::Vector3d axis = perching_axis_.normalized();
     double theta = perching_theta_ * 0.5;
     land_q.w() = cos(theta);
@@ -158,192 +241,134 @@ class Nodelet : public nodelet::Nodelet {
     land_q.z() = axis.z() * sin(theta);
     land_q = target_q * land_q;
 
-    std::cout << "iniState: \n"
-              << iniState << std::endl;
-    std::cout << "target_p: " << target_p.transpose() << std::endl;
-    std::cout << "target_v: " << target_v.transpose() << std::endl;
-    std::cout << "land_q: "
-              << land_q.w() << ","
-              << land_q.x() << ","
-              << land_q.y() << ","
-              << land_q.z() << "," << std::endl;
-
-    generate_new_traj_success = trajOptPtr_->generate_traj(iniState, target_p, target_v, land_q, 10, traj);
+    // generate trajectory
+    Trajectory traj;
+    bool generate_new_traj_success = trajOptPtr_->generate_traj(iniState, target_p, target_v, land_q, 10, traj);
     if (generate_new_traj_success) {
+      traj_poly_ = traj; // update global latest traj
       visPtr_->visualize_traj(traj, "traj");
 
       Eigen::Vector3d tail_pos = traj.getPos(traj.getTotalDuration());
       Eigen::Vector3d tail_vel = traj.getVel(traj.getTotalDuration());
       visPtr_->visualize_arrow(tail_pos, tail_pos + 0.5 * tail_vel, "tail_vel");
 
-      // publish generated trajectory as PolynomialTrajectory
       if (traj_pub_) {
-        std::cout << "Publishing  trajectory msg" << std::endl;
         quadrotor_msgs::PolynomialTrajectory traj_msg;
         traj_msg = traj2msg(traj);
         traj_pub_.publish(traj_msg);
       }
-    }
-    if (!generate_new_traj_success) {
-      triger_received_ = false;
-      return;
-      // assert(false);
+    } else {
+      // ROS_WARN("generate_traj failed at replan step");
     }
 
-    // NOTE run vis
-    // hopf fiberation
-    auto v2q = [](const Eigen::Vector3d& v, Eigen::Quaterniond& q) -> bool {
-      double a = v.x();
-      double b = v.y();
-      double c = v.z();
-      if (c == -1) {
-        return false;
-      }
-      double d = 1.0 / sqrt(2.0 * (1 + c));
-      q.w() = (1 + c) * d;
-      q.x() = -b * d;
-      q.y() = a * d;
-      q.z() = 0;
-      return true;
-    };
-
-    auto f_DN = [](const Eigen::Vector3d& x) {
-      double x_norm_2 = x.squaredNorm();
-      return (Eigen::MatrixXd::Identity(3, 3) - x * x.transpose() / x_norm_2) / sqrt(x_norm_2);
-    };
-    // auto f_D2N = [](const Eigen::Vector3d& x, const Eigen::Vector3d& y) {
-    //   double x_norm_2 = x.squaredNorm();
-    //   double x_norm_3 = x_norm_2 * x.norm();
-    //   Eigen::MatrixXd A = (3 * x * x.transpose() / x_norm_2 - Eigen::MatrixXd::Identity(3, 3));
-    //   return (A * y * x.transpose() - x * y.transpose() - x.dot(y) * Eigen::MatrixXd::Identity(3, 3)) / x_norm_3;
-    // };
-
+    // Publish target odom for visualization
     nav_msgs::Odometry msg;
     msg.header.frame_id = "world";
-    double dt = 0.001;
-    Eigen::Quaterniond q_last;
-    double max_omega = 0;
-    for (double t = 0; t <= traj.getTotalDuration(); t += dt) {
-      ros::Duration(dt).sleep();
-      // drone
-      Eigen::Vector3d p = traj.getPos(t);
-      Eigen::Vector3d a = traj.getAcc(t);
-      Eigen::Vector3d j = traj.getJer(t);
-      Eigen::Vector3d g(0, 0, -9.8);
-      Eigen::Vector3d thrust = a - g;
+    msg.pose.pose.position.x = target_p.x();
+    msg.pose.pose.position.y = target_p.y();
+    msg.pose.pose.position.z = target_p.z();
+    msg.pose.pose.orientation.w = land_q.w();
+    msg.pose.pose.orientation.x = land_q.x();
+    msg.pose.pose.orientation.y = land_q.y();
+    msg.pose.pose.orientation.z = land_q.z();
+    msg.header.stamp = ros::Time::now();
+    visPtr_->pub_msg(msg, "target_odom_received");
 
-      // std::cout << p.x() << " , " << p.z() << " , ";
+    // Also publish the real target to see the difference in rviz
+    nav_msgs::Odometry msg_real = msg;
+    msg_real.pose.pose.position.x = current_target_p_.x();
+    msg_real.pose.pose.position.y = current_target_p_.y();
+    msg_real.pose.pose.position.z = current_target_p_.z();
+    Eigen::Quaterniond q_real;
+    Eigen::AngleAxisd Rz_real(target_yaw_, Eigen::Vector3d::UnitZ());
+    Eigen::Quaterniond land_q_real(1, 0, 0, 0);
+    land_q_real.w() = cos(theta);
+    land_q_real.x() = axis.x() * sin(theta);
+    land_q_real.y() = axis.y() * sin(theta);
+    land_q_real.z() = axis.z() * sin(theta);
+    land_q_real = Eigen::Quaterniond(Rz_real) * land_q_real;
+    msg_real.pose.pose.orientation.w = land_q_real.w();
+    msg_real.pose.pose.orientation.x = land_q_real.x();
+    msg_real.pose.pose.orientation.y = land_q_real.y();
+    msg_real.pose.pose.orientation.z = land_q_real.z();
+    visPtr_->pub_msg(msg_real, "target_odom"); // Original topic is truth
 
-      Eigen::Vector3d zb = thrust.normalized();
-      {
-        // double a = zb.x();
-        // double b = zb.y();
-        // double c = zb.z();
-        Eigen::Vector3d zb_dot = f_DN(thrust) * j;
-        double omega12 = zb_dot.norm();
-        // if (omega12 > 3.1) {
-        //   std::cout << "omega: " << omega12 << "rad/s  t: " << t << std::endl;
-        // }
-        if (omega12 > max_omega) {
-          max_omega = omega12;
-        }
-        // double a_dot = zb_dot.x();
-        // double b_dot = zb_dot.y();
-        // double omega3 = (b * a_dot - a * b_dot) / (1 + c);
-        // std::cout << "jer: " << j.transpose() << std::endl;
-        // std::cout << "omega12: " << zb_dot.norm() << std::endl;
-        // std::cout << "omega3: " << omega3 << std::endl;
-        // std::cout << thrust.x() << " , " << thrust.z() << " , ";
-        // double omega2 = zb_dot.x() - zb.x() * zb_dot.z() / (zb.z() + 1);
-        // std::cout << omega2 << std::endl;
-        // std::cout << zb_dot.norm() << std::endl;
-      }
+    // === Drone State Sim Visualization & Status Check ===
+    Eigen::Vector3d p = has_odom_ ? odom_p_ : init_p_;
+    Eigen::Vector3d v = Eigen::Vector3d::Zero();
+    Eigen::Vector3d a = Eigen::Vector3d::Zero();
+    Eigen::Vector3d j = Eigen::Vector3d::Zero();
 
-      Eigen::Quaterniond q;
-      bool no_singlarity = v2q(zb, q);
-      Eigen::MatrixXd R_dot = (q.toRotationMatrix() - q_last.toRotationMatrix()) / dt;
-      Eigen::MatrixXd omega_M = q.toRotationMatrix().transpose() * R_dot;
-      // std::cout << "omega_M: \n" << omega_M << std::endl;
-      Eigen::Vector3d omega_real;
-      omega_real.x() = -omega_M(1, 2);
-      omega_real.y() = omega_M(0, 2);
-      omega_real.z() = -omega_M(0, 1);
-      // std::cout << "omega_real: " << omega_real.transpose() << std::endl;
-      q_last = q;
-      if (no_singlarity) {
-        msg.pose.pose.position.x = p.x();
-        msg.pose.pose.position.y = p.y();
-        msg.pose.pose.position.z = p.z();
-        msg.pose.pose.orientation.w = q.w();
-        msg.pose.pose.orientation.x = q.x();
-        msg.pose.pose.orientation.y = q.y();
-        msg.pose.pose.orientation.z = q.z();
-        msg.header.stamp = ros::Time::now();
-        visPtr_->visualize_traj(traj, "traj");
-        visPtr_->pub_msg(msg, "odom");
-      }
-      // target
-      // Eigen::Vector3d fake_target_v = target_v * (1.0 + 0.5 * sin(1e6 * t));
-      // target_p = target_p + fake_target_v * dt;
-      // target_v *= 1.0001;
-      target_p = target_p + target_v * dt;
-      msg.pose.pose.position.x = target_p.x();
-      msg.pose.pose.position.y = target_p.y();
-      msg.pose.pose.position.z = target_p.z();
-      msg.pose.pose.orientation.w = land_q.w();
-      msg.pose.pose.orientation.x = land_q.x();
-      msg.pose.pose.orientation.y = land_q.y();
-      msg.pose.pose.orientation.z = land_q.z();
-      msg.header.stamp = ros::Time::now();
-      visPtr_->pub_msg(msg, "target_odom");
-      if (trajOptPtr_->check_collilsion(p, a, target_p)) {
-        std::cout << "collide!  t: " << t << std::endl;
-      }
-      // TODO replan
-      if (debug_replan_ && t > 1.0 / plan_hz_ && traj.getTotalDuration() > 0.5) {
-        // ros::Duration(3.0).sleep();
-
-        if (targetEstimatorPtr_) {
-          Eigen::Vector3d real_p, real_v;
-          if (targetEstimatorPtr_->getTargetState(real_p, real_v)) {
-            target_p = real_p;
-            target_v = real_v;
-          }
-        }
-
-        iniState.col(0) = traj.getPos(t);
-        iniState.col(1) = traj.getVel(t);
-        iniState.col(2) = traj.getAcc(t);
-        iniState.col(3) = traj.getJer(t);
-        std::cout << "iniState: \n"
-                  << iniState << std::endl;
-        std::cout << "target_p: " << target_p.transpose() << std::endl;
-        std::cout << "target_v: " << target_v.transpose() << std::endl;
-        trajOptPtr_->generate_traj(iniState, target_p, target_v, land_q, 10, traj, t);
-        visPtr_->visualize_traj(traj, "traj");
-
-        quadrotor_msgs::PolynomialTrajectory traj_msg;
-        traj_msg = traj2msg(traj);
-        traj_pub_.publish(traj_msg);
-
-        t = 0;
-        std::cout << "max omega: " << max_omega << std::endl;
+    if (traj_poly_.getTotalDuration() > 0) {
+      if (traj_poly_.getTotalDuration() > dt) {
+        p = has_odom_ ? odom_p_ : traj_poly_.getPos(dt);
+        v = traj_poly_.getVel(dt);
+        a = traj_poly_.getAcc(dt);
+        j = traj_poly_.getJer(dt);
+      } else {
+        p = has_odom_ ? odom_p_ : traj_poly_.getPos(traj_poly_.getTotalDuration());
+        v = traj_poly_.getVel(traj_poly_.getTotalDuration());
+        a = traj_poly_.getAcc(traj_poly_.getTotalDuration());
+        j = traj_poly_.getJer(traj_poly_.getTotalDuration());
       }
     }
-    std::cout << "Final Position: " << traj.getPos(traj.getTotalDuration()).transpose() << std::endl;
-    std::cout << "tailV: " << traj.getVel(traj.getTotalDuration()).transpose() << std::endl;
-    std::cout << "max thrust: " << traj.getMaxThrust() << std::endl;
-    std::cout << "max Vel: " << traj.getMaxVelRate() << std::endl;
-    std::cout << "max Acc: " << traj.getMaxAccRate() << std::endl;
-    std::cout << "max omega: " << max_omega << std::endl;
-    std::cout << "highest posx, posy, posz: " << traj.getHighestPos().transpose() << std::endl;
+    
+    // Sim visualization
+    if (!has_odom_ && traj_poly_.getTotalDuration() > 0) {
+      Eigen::Vector3d g(0, 0, -9.8);
+      Eigen::Vector3d thrust = a - g;
+      
+      auto v2q = [](const Eigen::Vector3d& vec, Eigen::Quaterniond& q) -> bool {
+        double a_v = vec.x(); double b_v = vec.y(); double c_v = vec.z();
+        if (c_v == -1) return false;
+        double d_v = 1.0 / sqrt(2.0 * (1 + c_v));
+        q.w() = (1 + c_v) * d_v; q.x() = -b_v * d_v; q.y() = a_v * d_v; q.z() = 0;
+        return true;
+      };
 
-    triger_received_ = false;
+      Eigen::Quaterniond q;
+      if(v2q(thrust.normalized(), q)) {
+         msg.pose.pose.position.x = p.x(); msg.pose.pose.position.y = p.y(); msg.pose.pose.position.z = p.z();
+         msg.pose.pose.orientation.w = q.w(); msg.pose.pose.orientation.x = q.x(); msg.pose.pose.orientation.y = q.y(); msg.pose.pose.orientation.z = q.z();
+         msg.header.stamp = ros::Time::now();
+         visPtr_->pub_msg(msg, "odom");
+      }
+    }
+
+    // 1) Collision Check
+    if (active_tracking_ && traj_poly_.getTotalDuration() > 0 && trajOptPtr_->check_collilsion(p, a, current_target_p_)) {
+      ROS_WARN_THROTTLE(0.5, "Collide! dist to target: %f", (p - target_p).norm());
+    }
+
+    // 2) Landing Verification 
+    if (active_tracking_) {
+      double dz = std::abs(p.z() - current_target_p_.z());
+      double dxy = (p.head<2>() - current_target_p_.head<2>()).norm();
+      if (dz < 0.15 && dxy < 0.3) {
+        ROS_INFO_STREAM("[1;32mPerching Successful! Error: dxy=" << dxy << "m, dz=" << dz << "m[0m");
+        std::cout << "Final Position: " << p.transpose() << " \nFinal tailV: " << v.transpose() << std::endl;
+        
+        std::cout << "max thrust: " << traj_poly_.getMaxThrust() << std::endl;
+        std::cout << "max Vel: " << traj_poly_.getMaxVelRate() << std::endl;
+        std::cout << "max Acc: " << traj_poly_.getMaxAccRate() << std::endl;
+        
+        active_tracking_ = false; // Stop tracking successfully
+      }
+    }
   }
 
   void init(ros::NodeHandle& nh) {
     // set parameters of planning
     nh.getParam("replan", debug_replan_);
+
+    // Curve tracking configs
+    nh.param("curve_type", curve_type_, 1);
+    nh.param("curve_speed", curve_speed_, 1.0);
+    nh.param("curve_omega", curve_omega_, 0.5);
+    nh.param("curve_radius", curve_radius_, 1.0);
+
+    // Comm limits
+    nh.param("target_update_hz", target_update_hz_, 2.0);
 
     // NOTE once
     nh.getParam("perching_px", perching_p_.x());
